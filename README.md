@@ -2,7 +2,8 @@
 
 本项目基于 Manifold Tech 的开源项目 [Odin Navigation Stack 2](https://github.com/ManifoldTechLtd/Odin-Nav-Stack2.git)，面向**本末科技 D1 机器人**适配。项目将 Odin 建图与定位、二维栅格全局规划、NeuPAN 局部避障接入D1底盘控制 ，设置航点并执行自主导航任务。
 
-**[D1 实机使用手册](robots/d1/README.md)** · [建图与定位](ddt_ws/docs/D1_MAPPING_README.md) · [Web 控制台](ddt_ws/docs/D1_WEB_CONSOLE.md) · [底盘控制与安全门控](ddt_ws/docs/D1_BRIDGE.md)
+**[D1 实机使用手册](robots/d1/README.md)** 
+
 
 > 本仓库的 D1 入口是 `ddt_ws` 和 `scripts/ons2_d1*.sh`。
 
