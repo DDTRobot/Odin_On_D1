@@ -1,195 +1,198 @@
-# 本末科技 D1 机械人自主导航（ONS2）
+# 留形科技 odin1 空间记忆模组在 D1 上的控制指南
 
-本项目基于 Manifold Tech 的开源项目 [Odin Navigation Stack 2](https://github.com/ManifoldTechLtd/Odin-Nav-Stack2.git)，面向**本末科技 D1 机器人**适配。项目将 Odin 建图与定位、二维栅格全局规划、NeuPAN 局部避障接入D1底盘控制 ，设置航点并执行自主导航任务。
+本项目基于留形科技开源项目[Odin-Nav-Stack](https://github.com/ManifoldTechLtd/Odin-Nav-Stack2.git)开发，主要面向本末科技 D1 机器人自主导航，集成 Odin 建图定位、全局路径规划、NeuPAN 局部避障、底盘控制及 Web 可视化控制台，整体系统架构图如下：
 
-**[D1 实机使用手册](robots/d1/README.md)** 
+![odin1_on_d1](./figures/odin1_on_D1.jpg)
+![odin1_on_d1](./figures/web.gif)
+![odin1_on_d1](./figures/d1.gif)
+![odin1_on_d1](./figures/d1h.gif)
 
+## 仓库总体结构
 
-> 本仓库的 D1 入口是 `ddt_ws` 和 `scripts/ons2_d1*.sh`。
+```bash
+Odin-Nav-Stack2/
+├── ddt_ws/                         # ★ D1 机器人 ROS 2 工作区
+├── ros2_ws/                        # 原工程 ROS 2 工作区
+├── NeuPAN/                         # ★ 局部路径规划与动态避障算法
+├── web_console/                    # ★ Web 可视化控制台
+├── scripts/                        # ★ 启动、停止与辅助工具脚本
+├── robots/                         # ★ 各机器人配置文件
+├── customer_file/                  # 用户现场地图及点云数据（本地）
+├── perception/                     # 感知模块
+├── odin_rtk_fusion/                # Odin 与 RTK 融合定位（子模块）
+├── sru/                            # 端到端无地图视觉导航
+├── yolov5/                         # YOLOv5 目标检测（子模块）
+├── docs/                           # 项目技术文档
+├── figures/                        # 项目图片、演示 GIF
+├── .pytest_cache/                  # Python 测试缓存
+├── .git/                           # Git 版本管理
+├── .gitignore                      # Git 忽略规则
+├── .gitmodules                     # Git 子模块配置
+├── .dockerignore                   # Docker 忽略规则
+├── LICENSE                         # 开源许可证
+├── README.md                       # D1 项目说明
+└── README.zh-CN.md                 # 原工程中文说明
+```
+其中标记 ★ 的目录是当前 D1 项目开发的核心目录。
 
-![D1 自主导航演示](figures/web.gif)
-
-![D1 自主导航演示](figures/d1.gif)
-
-![D1 自主导航演示](figures/d1h.gif)
-
-
-## D1 如何完成自主导航
-
-| 环节 | 实现 | 作用 |
+## D1 ROS 2 工作区（ddt_ws）
+D1 实机导航的核心代码目录。
+```bash 
+ddt_ws/
+├── src/                            # ROS 2 功能包源码
+│   ├── ons2_bringup/               # 导航系统启动与参数配置
+│   ├── nav_interfaces/             # 自定义消息、服务、动作接口
+│   ├── odin_ros_driver/            # Odin 传感器驱动
+│   ├── mission_manager/            # 导航任务管理
+│   ├── map_planner/                # 全局路径规划
+│   ├── sliding_map/                # 局部滑动地图与障碍物感知
+│   ├── neupan_ros/                # NeuPAN ROS 2 封装
+│   ├── d1_ros_control/             # D1 底盘控制
+│   ├── pointcloud_saver/           # 点云数据保存
+│   ├── atomic_move/                # 基础运动控制
+│   ├── odin_vlm_terminal/          # 视觉语言模型交互
+│   └── sru_nav/                    # SRU 无地图导航接口
+├── docs/                           # D1 工作区技术文档
+├── scripts/                        # 工作区辅助脚本
+├── image/                          # 文档图片
+├── setup.bash                      # 工作区环境加载
+├── CHANGELOG.md                    # 更新日志
+├── README.md                       # 工作区说明
+└── .gitignore
+```
+核心功能包说明
+| 功能包 | 主要功能 | 重要程度 |
 |---|---|---|
-| 建图与定位 | Odin、`odin_ros_driver` | 提供位姿与点云；支持同场采集定位 BIN 和导航栅格 |
-| 障碍感知 | 点云滤波、`sliding_map` | 维护局部障碍栅格，生成 `/scan_360` 合成扫描 |
-| 任务与全局规划 | `mission_manager`、`map_planner` | 管理多航点任务，在二维栅格上规划和更新路线 |
-| 局部规划 | `neupan_ros`、NeuPAN | 根据参考路径、位姿和实时障碍预测局部轨迹，输出 `/cmd_vel` |
-| 底盘执行 | `d1_ros_control/user_command` | 对运动指令进行门控、限速和断流归零，连接 D1 底盘控制器 |
-
-Web 支持实时查看地图、下发与取消任务、人工接管和录包。在原工程的基础上添加路径跟踪可视化、二维格栅地图修改插件以及pcd to pgm 插件。
-
-## 快速开始
-
-以下命令在 D1 主机的 Bash 终端执行。环境为 Ubuntu 22.04、ROS 2 Humble，需已安装 `colcon`、`tmux`、ROS 依赖及 [NeuPAN 依赖](NeuPAN/pyproject.toml)。已部署的机器可跳过编译。
-
-### 1. 首次编译
-
-在停止导航后，使用未加载其他 ROS 工作区的新终端。先解决 `rosdep check` 报告的缺失依赖，再串行构建以降低内存占用。
-
-```bash
-cd ~/Odin-Nav-Stack2/ddt_ws
-source /opt/ros/humble/setup.bash
-
-MAKEFLAGS="-j1" CMAKE_BUILD_PARALLEL_LEVEL=1 \
-colcon build \
-  --executor sequential \
-  --event-handlers console_direct+ \
-  --packages-select \
-    atomic_move d1_bringup ddt_msgs map_planner mission_manager \
-    nav_interfaces neupan_ros odin_ros_driver odin_vlm_terminal \
-    ons2_bringup pointcloud_saver sliding_map sru_nav user_command
-```
-
-### 2.建图
-#### 启动前
-
-在实机 Odin 驱动实际使用的 `config/control_command.yaml` 中设置：
-
-```yaml
-custom_map_mode: 1    #建图模式 
-```
-#### 终端 1：Odin 驱动
-
-加载实机 Odin 驱动的 ROS 环境后启动：
-
-```bash
-ros2 launch odin_ros_driver odin1_ros2.launch.py
-
-```
-
-#### 终端 2：点云保存节点
-
-```bash
-cd ~/Odin-Nav-Stack2
-source ddt_ws/setup.bash
-mkdir -p "$HOME/Odin-Nav-Stack2/customer_file"
-ros2 launch pointcloud_saver pointcloud_saver.launch.py \
-  save_dir:="$HOME/Odin-Nav-Stack2/customer_file"
-```
-#### 第一步：终端 3：开始记录
-```bash
-cd ~/Odin-Nav-Stack2
-source ddt_ws/setup.bash
-ros2 service call /pointcloud_saver/start_recording std_srvs/srv/Trigger '{}'
-```
-#### 停止点云积累
-
-在刚才调用 start_recording 的终端执行：
-
-```bash
-ros2 service call /pointcloud_saver/stop_recording std_srvs/srv/Trigger '{}'
-```
-#### 第二步：保存 PCD
-
-```bash
-cd ~/Odin-Nav-Stack2
-source ddt_ws/setup.bash
-ros2 service call /pointcloud_saver/save_map pointcloud_saver/srv/SaveMap \
-  "{filename: 'd1_site_new.pcd', voxel_size: 0.1, apply_statistical_filter: true}"
-```
-确认返回 `success: true`、点数大于 0，并核对 `saved_path`。按前面的 `save_dir`，文件应在：
-
-```text
-/home/robot/Odin-Nav-Stack2/customer_file/d1_site_new.pcd
-```
-#### 第三步：保存 Odin 的 BIN
-
-原工程 ROS 2 保存 BIN 的命令如下。先检查实机服务类型：
-
-```bash
-ros2 service type /odin1/save_map
-```
-
-**如果返回 `odin_ros_driver/srv/SaveMap`，且接口请求字段为 `value`**，执行：
-
-```bash
-cd ~/Odin-Nav-Stack2
-source ddt_ws/setup.bash
-ros2 service call /odin1/save_map odin_ros_driver/srv/SaveMap '{value: 1}'
-```
-等待驱动确认保存完成，从响应或驱动日志找到**本次生成的 BIN 文件路径**，再复制、重命名：
-在实机 Odin 驱动实际使用的 `config/control_command.yaml` 中设置：
-
-```yaml
-mapping_result_dest_dir: "/home/robot/odin_maps" # "": if not specified, save to default location of {ws}/src/odin_ros_driver/map/{driver_start_time}/
-mapping_result_file_name: "" # "": if not specified, save to location above with default file name of map_{map_save_time}.bin
-
-```
-#### 第四步：
-确认```/home/robot/odin_maps```和```/Odin-Nav-Stack2/customer_file``` 目录下有.pcd和.bin文件
-
-1. 在**点云保存 launch 的终端**按 `Ctrl+C`。
-2. 在**Odin 驱动 launch 的终端**按 `Ctrl+C`，正常结束本次建图。
-3. 然后才按第 2 节把 Odin 改成 `custom_map_mode: 2`、设置本次 BIN 路径并重启。
+| `ons2_bringup` | 系统启动、节点组织、参数加载 | ★★★★★ |
+| `odin_ros_driver` | 获取位姿、点云、IMU 等传感器数据 | ★★★★★ |
+| `mission_manager` | 航点管理、任务执行、任务状态管理 | ★★★★★ |
+| `map_planner` | 二维栅格地图、全局路径规划与更新 | ★★★★★ |
+| `sliding_map` | 局部障碍物地图、合成激光扫描 | ★★★★★ |
+| `neupan_ros` | 局部路径规划、动态避障、速度生成 | ★★★★★ |
+| `d1_ros_control` | 底盘通信、速度限制、安全门控 | ★★★★★ |
+| `nav_interfaces` | 定义模块间通信接口 | ★★★★ |
+| `pointcloud_saver` | 建图过程中保存点云 | ★★★★ |
+| `atomic_move` | 基础运动指令执行 | ★★★ |
+| `sru_nav` | 无地图端到端导航 | ★★★ |
+| `odin_vlm_terminal` | 视觉语言模型及智能交互 | ★★ |
 
 
-### 启动导航
 
-```bash
-cd ~/Odin-Nav-Stack2
-bash scripts/ons2_d1_web.sh
-```
-#### 第二个终端
-注意：在**Odin 驱动 launch 的终端**按 `Ctrl+C`，正常结束本次建图。
-
-```bash
-cd ~/Odin-Nav-Stack2
-source ddt_ws/setup.bash
-ros2 launch odin_ros_driver odin1_ros2.launch.py
-```
-### 四轮足(d1)和双轮足(d1h)导航参数
-#### 四轮足(d1)
-```bash 
-...
-  ref_speed: 0.6
-...
-
-  length: 0.75
-  width: 0.50
-...
-  sensor_mount:
-    parent: odin1_base_link
-    child: base_link
-    x: -0.27 # [m] Translation along sensor +X (forward)
-    y: 0.0 # [m] Translation along sensor +Y (left)
-    z: 0.12 # [m] Translation along sensor +Z (up)
-    yaw: 0.0 # [rad] Yaw rotation from parent to child around +Z
-...
-
-
-```
-
-#### 双轮足（d1h）
+## NeuPAN 局部规划算法
 
 ```bash 
-...
-  ref_speed: 0.4
-...
+NeuPAN/
+├── neupan/                         # NeuPAN 核心算法源码
+├── example/                        # 算法运行示例
+├── __init__.py
+├── pyproject.toml                  # Python 项目及构建配置
+├── requirements.txt                # Python 依赖
+├── README.md                       # 算法使用说明
+├── LICENSE
+└── .gitignore
+```
+NeuPAN 相关代码分为三个部分：
+| 路径 | 职责 |
+|---|---|
+| `NeuPAN/neupan/` | 核心规划与避障算法 |
+| `ddt_ws/src/neupan_ros/` | ROS 2 数据接收、算法调用、控制指令发布 |
+| `robots/d1/neupan/` | D1 机器人专用算法配置 |
 
-  length: 0.35
-  width: 0.50
-...
-  sensor_mount:
-    parent: odin1_base_link
-    child: base_link
-    x: -0.12 # [m] Translation along sensor +X (forward)
-    y: 0.0 # [m] Translation along sensor +Y (left)
-    z: 0.12 # [m] Translation along sensor +Z (up)
-    yaw: 0.0 # [rad] Yaw rotation from parent to child around +Z
-...
+如果需要修改避障效果、路径跟踪效果、局部规划行为，重点关注这三个目录。
+
+## Web 可视化控制台
+```bash 
+
+web_console/
+├── frontend/                       # Web 前端界面
+├── server.py                       # Web 后端服务
+├── core.py                         # 核心业务逻辑
+├── hub.py                          # 数据分发与通信
+├── ros2_adapter.py                 # ROS 2 通信适配
+├── ros1_adapter.py                 # ROS 1 通信适配
+├── mission.py                      # 导航任务管理
+├── camera.py                       # 相机数据处理
+├── intercom.py                     # 语音对讲
+├── live_grid.py                    # 实时栅格地图
+├── map_catalog.py                  # 地图列表管理
+├── map_editor.py                   # 二维栅格地图编辑
+├── pcd_worker.py                   # PCD 点云处理
+├── pcd_workflow.py                 # 点云地图转换工作流
+├── recorder.py                     # 数据录制
+├── odin_launch.py                  # Odin 启动管理
+├── odin_legacy.py                  # Odin 旧版兼容
+├── odin_pair.py                    # Odin 配对
+├── pair_capture.py                 # 配对采集
+├── __init__.py
+└── ...
+```
+主要功能包括：
+- 实时地图显示
+- 机器人位姿显示
+- 全局路径与路径跟踪可视化
+- 多航点任务下发与取消
+- 手动控制与人工接管
+- 二维栅格地图编辑
+- PCD 转 PGM 地图处理
+- 相机画面显示
+- 数据录包
+
+## 启动与工具脚本
+```bash
+scripts/
+├── ons2_d1.sh                      # ★ D1 导航启动
+├── ons2_d1_web.sh                  # ★ D1 Web 控制台启动
+├── ons2_d1_stop.sh                 # ★ D1 导航停止
+
 ```
 
+## 机器人配置目录
+```bash
+robots/
+├── d1/                             #  D1
+│   ├── robot.yaml                  # 机器人配置参数
+│   ├── neupan/                     # NeuPAN 专用配置
+│   └── README.md                   # D1 实机使用手册
+├── d1h/                            # D1 双轮足模式 机器人
+```
+
+## 用户地图
+```bash
+customer_file/
+├── d1_site.bin                     # Odin 定位地图
+├── d1_site_new.bin                 # 新版 Odin 定位地图
+└── d1_site_new.pcd                 # 现场三维点云地图
+```
+常见地图文件的区别
+| 文件格式 | 用途 |
+|---|---|
+| `.bin` | Odin 重定位地图 |
+| `.pcd` | 三维点云数据 |
+| `.pgm` | 二维占据栅格地图 |
+| `.yaml` | 地图分辨率、原点及占据阈值等信息 |
+
+## 二次开发快速定位
+
+| 开发需求 | 对应文件或目录 |
+|---|---|
+| 修改导航启动流程 | `scripts/ons2_d1.sh` |
+| 修改 ROS 2 节点启动配置 | `ddt_ws/src/ons2_bringup/` |
+| 修改全局路径规划 | `ddt_ws/src/map_planner/` |
+| 修改局部规划算法 | `NeuPAN/neupan/` |
+| 修改局部规划 ROS 接口 | `ddt_ws/src/neupan_ros/` |
+| 修改避障参数 | `robots/d1/neupan/` |
+| 修改局部障碍物感知 | `ddt_ws/src/sliding_map/` |
+| 修改航点任务逻辑 | `ddt_ws/src/mission_manager/` |
+| 修改底盘速度及安全控制 | `ddt_ws/src/d1_ros_control/` |
+| 修改机器人配置 | `robots/d1/robot.yaml` |
+| 修改 Web 前端 | `web_console/frontend/` |
+| 修改 Web 后端 | `web_console/server.py` |
+| 修改 Web 与 ROS 2 通信 | `web_console/ros2_adapter.py` |
+| 修改地图编辑功能 | `web_console/map_editor.py` |
+| 修改点云转地图功能 | `web_console/pcd_workflow.py` |
+| 修改地图处理工具 | `scripts/map_processing/` |
+| 修改自定义通信协议 | `ddt_ws/src/nav_interfaces/` |
+| 修改无地图导航算法 | `sru/src/` |
 
 
-
-## 来源与许可
-
-感谢 [Manifold Tech / Odin-Nav-Stack2](https://github.com/ManifoldTechLtd/Odin-Nav-Stack2) 及相关开源项目。仓库许可见 [LICENSE](LICENSE)，各组件的版权声明和许可请参见相应源码及随附文件。
+总结：当前 D1 项目最核心的是五个目录：ddt_ws/、NeuPAN/、web_console/、scripts/、robots/d1/，分别负责导航系统、规划算法、人机交互、系统启停和机器人参数配置。
