@@ -1,0 +1,9 @@
+/build/
+/install/
+/log/
+
+# Only the built-in blank navigation grid belongs in source control.
+!/src/map_planner/maps/
+/src/map_planner/maps/*
+!/src/map_planner/maps/empty.yaml
+!/src/map_planner/maps/empty.pgm
