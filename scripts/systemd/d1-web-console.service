@@ -1,0 +1,19 @@
+# User unit: ~/.config/systemd/user/d1-web-console.service
+[Unit]
+Description=ONS2 D1 web console (ROS 2 Humble)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment="ONS2_REPO_ROOT=%h/Odin-Nav-Stack2"
+Environment="ROS_DOMAIN_ID=0"
+EnvironmentFile=-%h/.config/ons2/d1-web-console.env
+ExecStart=/bin/bash -c 'exec bash "${ONS2_REPO_ROOT}/scripts/ons2_d1_web.sh"'
+# Console restarts must not kill navigation or bag sessions.
+KillMode=process
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

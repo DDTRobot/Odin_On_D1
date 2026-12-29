@@ -18,6 +18,8 @@ class NavigationAndTeleopController:
         cmd_timeout_sec: float = 0.6,
         max_linear_vel: float = 0.6,
         max_angular_vel: float = 0.8,
+        require_chassis_gate: bool = False,
+        set_chassis_enabled_fn: Optional[Callable[[bool], Tuple[bool, str]]] = None,
     ):
         self._call_service_fn = call_service_fn or (lambda srv: (True, "noop"))
         self._publish_cmd_vel_fn = publish_cmd_vel_fn or (lambda vx, vy, vyaw: None)
@@ -27,6 +29,10 @@ class NavigationAndTeleopController:
         self.max_linear_vel = float(max_linear_vel)
         self.max_angular_vel = float(max_angular_vel)
 
+        self.require_chassis_gate = require_chassis_gate
+        self._set_chassis_enabled_fn = set_chassis_enabled_fn
+        self.chassis_enabled = None  # Only updated from the bridge's state topic.
+        self._action_lock = threading.RLock()
         self._lock = threading.Lock()
         self.estop_locked = False
         self.teleop_active = False
@@ -45,7 +51,29 @@ class NavigationAndTeleopController:
             return 0.0
         return max(-abs(limit), min(abs(limit), v))
 
+    def update_chassis_enabled(self, enabled):
+        with self._lock:
+            self.chassis_enabled = enabled
+            if self.require_chassis_gate and enabled is not True:
+                # Never replay a cached manual command after a bridge disconnect/rebind.
+                self.target_vel = (0.0, 0.0, 0.0)
+
+    def _chassis_gate(self, enabled):
+        if not self.require_chassis_gate:
+            return True, ''
+        if self._set_chassis_enabled_fn is None:
+            return False, 'D1 桥使能服务尚未连接'
+        try:
+            return self._set_chassis_enabled_fn(enabled)
+        except Exception as exc:
+            return False, 'D1 桥使能调用失败：' + str(exc)
+
     def execute_nav_command(self, action: str) -> dict:
+        # Serialize long-running stop/release service calls from HTTP threads.
+        with self._action_lock:
+            return self._execute_nav_command(action)
+
+    def _execute_nav_command(self, action: str) -> dict:
         act = (action or "").strip().lower()
         now = time.time()
 
@@ -58,17 +86,25 @@ class NavigationAndTeleopController:
             self._publish_estop_fn(True)
             self._publish_neupan_stop_fn()
             self._publish_cmd_vel_fn(0.0, 0.0, 0.0)
+            gate_ok, gate_msg = self._chassis_gate(False)
             ok, msg = self._call_service_fn("/waypoint_manager/pause")
             with self._lock:
-                self.last_action_message = f"🚨 已触发紧急停止（持续锁定零速；任务暂停: {msg}）"
-            return {"ok": True, "action": act, "message": self.last_action_message, "control": self.get_status()}
+                self.last_action_message = f"已锁定网页零速；任务暂停: {msg}"
+                if self.require_chassis_gate:
+                    self.last_action_message += f"；底盘桥锁定零速: {gate_msg}"
+            return {"ok": gate_ok, "action": act, "message": self.last_action_message, "control": self.get_status()}
 
         if act == "release_emergency_stop":
+            gate_ok, gate_msg = self._chassis_gate(True)
+            if not gate_ok:
+                return {"ok": False, "action": act, "message": gate_msg, "control": self.get_status()}
             with self._lock:
                 self.estop_locked = False
                 self.target_vel = (0.0, 0.0, 0.0)
                 self.last_action_at = now
-                self.last_action_message = "🔓 已解除急停锁定（可点击继续导航或接管手控）"
+                self.last_action_message = (
+                    "🔓 已解除软件停止（桥允许接收运动指令，不代表硬件已就绪）"
+                    if self.require_chassis_gate else "🔓 已解除急停锁定（可点击继续导航或接管手控）")
             self._publish_estop_fn(False)
             self._publish_cmd_vel_fn(0.0, 0.0, 0.0)
             return {"ok": True, "action": act, "message": self.last_action_message, "control": self.get_status()}
@@ -86,6 +122,8 @@ class NavigationAndTeleopController:
             return {"ok": ok, "action": act, "message": self.last_action_message, "control": self.get_status()}
 
         if act == "resume":
+            if self.require_chassis_gate and (self.estop_locked or self.chassis_enabled is not True):
+                return {"ok": False, "message": '请先解除软件停止，再继续导航', "control": self.get_status()}
             with self._lock:
                 was_estop = self.estop_locked
                 self.estop_locked = False
@@ -126,7 +164,11 @@ class NavigationAndTeleopController:
 
         raise ValueError(f"未知的导航控制指令: {action}")
 
-    def set_teleop_takeover(
+    def set_teleop_takeover(self, active, resume_navigation=False, now=None):
+        with self._action_lock:
+            return self._set_teleop_takeover(active, resume_navigation, now)
+
+    def _set_teleop_takeover(
         self,
         active: bool,
         resume_navigation: bool = False,
@@ -134,19 +176,25 @@ class NavigationAndTeleopController:
     ) -> dict:
         now = time.time() if now is None else float(now)
         if active:
+            if self.require_chassis_gate and (self.estop_locked or self.chassis_enabled is not True):
+                return {"ok": False, "message": '请先解除软件停止，再接管手控', "control": self.get_status()}
             with self._lock:
                 was_estop = self.estop_locked
                 self.estop_locked = False
-                self.teleop_active = True
+                self.teleop_active = False
                 self.target_vel = (0.0, 0.0, 0.0)
                 self.last_vel_at = now
                 self.last_action_at = now
             if was_estop:
                 self._publish_estop_fn(False)
-            self._call_service_fn("/waypoint_manager/pause")
+            paused, pause_message = self._call_service_fn("/waypoint_manager/pause")
             self._publish_neupan_stop_fn()
             self._publish_cmd_vel_fn(0.0, 0.0, 0.0)
+            if self.require_chassis_gate and not paused:
+                return {"ok": False, "message": '任务暂停未确认，拒绝手控接管：' + pause_message,
+                        "control": self.get_status()}
             with self._lock:
+                self.teleop_active = True
                 self.last_action_message = "🕹️ 已接管手控（导航自动暂停，松手自动零速保护）"
         else:
             with self._lock:
@@ -154,10 +202,16 @@ class NavigationAndTeleopController:
                 self.target_vel = (0.0, 0.0, 0.0)
                 self.last_action_at = now
             self._publish_cmd_vel_fn(0.0, 0.0, 0.0)
+            if resume_navigation and self.require_chassis_gate and (self.estop_locked or self.chassis_enabled is not True):
+                return {"ok": False, "message": 'D1 桥未确认允许输出，导航保持暂停', "control": self.get_status()}
             if resume_navigation:
                 ok, msg = self._call_service_fn("/waypoint_manager/resume")
                 with self._lock:
-                    self.last_action_message = f"🔄 已释放手控并继续导航（{msg}）"
+                    self.last_action_message = (f"🔄 已释放手控并继续导航（{msg}）" if ok
+                                                else f"已释放手控，但继续导航失败：{msg}")
+                if not ok:
+                    return {"ok": False, "teleop_active": False,
+                            "message": self.last_action_message, "control": self.get_status()}
             else:
                 with self._lock:
                     self.last_action_message = "⏸️ 已退出手控模式（导航保持暂停）"
@@ -178,6 +232,8 @@ class NavigationAndTeleopController:
     ) -> dict:
         now = time.time() if now is None else float(now)
         with self._lock:
+            if self.require_chassis_gate and self.chassis_enabled is not True:
+                raise RuntimeError("D1 桥未确认允许输出，请先连接底盘桥并解除软件停止")
             if self.estop_locked:
                 raise RuntimeError("当前处于急停锁定状态，请先解除急停")
             if not self.teleop_active:
@@ -202,7 +258,8 @@ class NavigationAndTeleopController:
             if self.estop_locked:
                 pub_vel = (0.0, 0.0, 0.0)
             elif self.teleop_active:
-                if (now - self.last_vel_at) > self.cmd_timeout_sec:
+                if ((now - self.last_vel_at) > self.cmd_timeout_sec
+                        or (self.require_chassis_gate and self.chassis_enabled is not True)):
                     self.target_vel = (0.0, 0.0, 0.0)
                 pub_vel = self.target_vel
         if pub_vel is not None:
@@ -212,6 +269,8 @@ class NavigationAndTeleopController:
         with self._lock:
             return {
                 "estop_locked": self.estop_locked,
+                "chassis_gate_required": self.require_chassis_gate,
+                "chassis_enabled": self.chassis_enabled,
                 "teleop_active": self.teleop_active,
                 "target_vel": {
                     "vx": round(self.target_vel[0], 3),

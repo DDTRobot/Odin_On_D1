@@ -315,3 +315,85 @@ def test_stop_latches_against_stray_topic_path_until_new_action(ros_context, mon
     finally:
         node.destroy_node()
         ros2_shim.bind_node(None)
+
+
+# Scheduling regressions: optional RViz work must not gate valid control.
+def test_velocity_is_published_before_optional_visualization(core, monkeypatch):
+    _set_tf(core)
+    core._control_cycle()
+    _set_path(core)
+    _feed_scan(core)
+    events = []
+    monkeypatch.setattr(core.vel_pub, 'publish', lambda msg: events.append(('velocity', msg)))
+    monkeypatch.setattr(core, '_publish_visualizations', lambda info: events.append(('visualization', info)))
+    core._control_cycle()
+    assert core.test_modes[-1] == 'MPC'
+    assert [event[0] for event in events] == ['velocity', 'visualization']
+    assert events[0][1].linear.x > 0.0
+
+
+def test_unused_visualization_builders_are_skipped(core, monkeypatch):
+    names = ('ref_path_pub', 'plan_pub', 'ref_state_pub', 'point_markers_pub_dune',
+             'point_markers_pub_nrmp', 'robot_marker_pub')
+    built = []
+    for name in names:
+        publisher = getattr(core, name)
+        monkeypatch.setattr(publisher, 'get_num_connections', lambda: 0)
+        monkeypatch.setattr(publisher, 'publish', lambda msg: built.append(msg))
+    for name in ('generate_path_msg', 'generate_dune_points_markers_msg',
+                 'generate_nrmp_points_markers_msg', 'generate_robot_marker_msg'):
+        monkeypatch.setattr(core, name, lambda *args: pytest.fail('Unused RViz builder ran'))
+    core._publish_visualizations({'opt_state_list': [1], 'ref_state_list': [2]})
+    assert built == []
+    assert core._trace_visualization_ms >= 0.0
+
+
+def test_subscribed_visualizations_are_still_delivered(core, monkeypatch):
+    _set_path(core)
+    names = ('ref_path_pub', 'plan_pub', 'ref_state_pub', 'point_markers_pub_dune',
+             'point_markers_pub_nrmp', 'robot_marker_pub')
+    delivered = []
+    for name in names:
+        publisher = getattr(core, name)
+        monkeypatch.setattr(publisher, 'get_num_connections', lambda: 1)
+        monkeypatch.setattr(publisher, 'publish', lambda msg, topic=name: delivered.append(topic))
+    for name in ('generate_path_msg', 'generate_dune_points_markers_msg',
+                 'generate_nrmp_points_markers_msg', 'generate_robot_marker_msg'):
+        monkeypatch.setattr(core, name, lambda *args: object())
+    core._publish_visualizations({'opt_state_list': [1], 'ref_state_list': [2]})
+    assert delivered == list(names)
+
+
+def test_visualization_failure_does_not_zero_a_valid_control_result(core, monkeypatch):
+    _set_tf(core)
+    core._control_cycle()
+    _set_path(core)
+    _feed_scan(core)
+    monkeypatch.setattr(core.plan_pub, 'get_num_connections', lambda: 1)
+    def broken_builder(*args):
+        raise RuntimeError('RViz serialization failure')
+    monkeypatch.setattr(core, 'generate_path_msg', broken_builder)
+    core._control_cycle()
+    assert core.test_modes[-1] == 'MPC'
+    assert len(core.test_published) == 1
+    assert core.test_published[0].linear.x > 0.0
+
+
+def test_trace_separates_scan_reception_and_successful_processing(core, monkeypatch):
+    import json
+    published = []
+    monkeypatch.setattr(core.control_trace_pub, 'publish', published.append)
+    core._last_scan_t = time.time()
+    core._last_scan_ok_mono = time.monotonic() - 0.75
+    core._publish_control_trace('WAIT_SCAN')
+    trace = json.loads(published[-1].data)
+    assert trace['scan_age_sec'] < 0.1
+    assert 0.75 <= trace['scan_processed_age_sec'] < 1.0
+    core._last_scan_ok_mono = None
+    core._publish_control_trace('WAIT_SCAN')
+    assert json.loads(published[-1].data)['scan_processed_age_sec'] is None
+
+
+def test_shim_subscriber_count_matches_ros2(core, monkeypatch):
+    monkeypatch.setattr(core.plan_pub._pub, 'get_subscription_count', lambda: 3)
+    assert core.plan_pub.get_num_connections() == 3

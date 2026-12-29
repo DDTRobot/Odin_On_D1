@@ -242,6 +242,10 @@ class _Publisher:
         _sanitize_msg(msg)
         self._pub.publish(msg)
 
+    def get_num_connections(self) -> int:
+        """ROS 1-compatible subscriber count, used to skip unused RViz builders."""
+        return self._pub.get_subscription_count()
+
 
 class _Subscriber:
     def __init__(self, topic: str, msg_type, callback: Callable, queue_size=None):

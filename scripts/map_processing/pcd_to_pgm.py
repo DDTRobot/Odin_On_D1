@@ -25,6 +25,8 @@ with ROS map_server:
 
 Usage:
     python pcd_to_pgm.py <input.pcd> [options]
+    python pcd_to_pgm.py --gui [input.pcd]
+    python pcd_to_pgm.py input.pcd --package map_bundle --start X Y --goal X Y
 """
 
 import argparse
@@ -36,324 +38,200 @@ import numpy as np
 
 
 def lzf_decompress_pure(compressed, uncompressed_size):
-    """Pure-Python LZF decompressor (matching liblzf lzf_d.c)."""
+    """Strict pure-Python LZF decompressor; malformed files raise ValueError."""
     out = bytearray()
     ip = 0
-    n = len(compressed)
-    while ip < n and len(out) < uncompressed_size:
-        ctrl = compressed[ip]
-        ip += 1
-        if ctrl < 32:
-            out.extend(compressed[ip:ip + ctrl + 1])
-            ip += ctrl + 1
-        else:
-            length = (ctrl >> 5) + 2
-            if length == 9:
-                length += compressed[ip]
-                ip += 1
-            offset = ((ctrl & 0x1f) << 8) + compressed[ip]
+    try:
+        while ip < len(compressed):
+            ctrl = compressed[ip]
             ip += 1
-            ref = len(out) - offset - 1
-            if ref < 0:
-                raise ValueError("Corrupted LZF data")
-            for _ in range(length):
-                out.append(out[ref])
-                ref += 1
+            if ctrl < 32:
+                count = ctrl + 1
+                if ip + count > len(compressed):
+                    raise ValueError("Truncated LZF literal")
+                out.extend(compressed[ip:ip + count])
+                ip += count
+            else:
+                length = (ctrl >> 5) + 2
+                if length == 9:
+                    length += compressed[ip]
+                    ip += 1
+                offset = ((ctrl & 0x1f) << 8) + compressed[ip]
+                ip += 1
+                ref = len(out) - offset - 1
+                if ref < 0:
+                    raise ValueError("Invalid LZF back reference")
+                if len(out) + length > uncompressed_size:
+                    raise ValueError("LZF output exceeds declared size")
+                for _ in range(length):
+                    out.append(out[ref])
+                    ref += 1
+            if len(out) > uncompressed_size:
+                raise ValueError("LZF output exceeds declared size")
+    except IndexError as exc:
+        raise ValueError("Truncated LZF data") from exc
     if len(out) != uncompressed_size:
         raise ValueError("LZF decompressed size mismatch")
     return bytes(out)
 
 
 def read_pcd(filepath):
-    """Read a PCD file (ascii, binary, or binary_compressed) and return an Nx3 numpy array of XYZ coordinates."""
-    with open(filepath, 'rb') as f:
+    """Read XYZ from ascii/binary/binary_compressed PCD, honoring field COUNT.
+
+    Auxiliary fields are skipped. Binary layouts are little-endian; compressed
+    layouts are field-major. Errors never terminate the caller or GUI process.
+    """
+    with open(filepath, 'rb') as stream:
         header = {}
         while True:
-            line = f.readline()
-            if not line:
-                raise ValueError("Unexpected EOF in PCD header before DATA line")
-            line_str = line.decode('ascii', errors='ignore').strip()
-            if line_str.startswith('#') or line_str == '':
+            raw = stream.readline()
+            if not raw:
+                raise ValueError('Unexpected EOF before PCD DATA line')
+            line = raw.decode('ascii').strip()
+            if not line or line.startswith('#'):
                 continue
-            if line_str.startswith('DATA'):
-                parts = line_str.split()
-                header['DATA'] = parts[1] if len(parts) > 1 else 'ascii'
+            parts = line.split(None, 1)
+            if len(parts) != 2:
+                raise ValueError(f'Invalid PCD header line: {line}')
+            header[parts[0].upper()] = parts[1]
+            if parts[0].upper() == 'DATA':
                 break
-            parts = line_str.split(None, 1)
-            if len(parts) == 2:
-                header[parts[0]] = parts[1]
-
-        num_points = int(header.get('POINTS', header.get('WIDTH', '0')))
-        data_format = header.get('DATA', 'ascii').lower()
-
-        fields = header.get('FIELDS', 'x y z').split()
-        sizes = [int(s) for s in header.get('SIZE', '4 4 4').split()]
-        types = header.get('TYPE', 'F F F').split()
-        counts = [int(c) for c in header.get('COUNT', ' '.join(['1'] * len(fields))).split()]
-
-        field_bytes = [s * c for s, c in zip(sizes, counts)]
-        point_size = sum(field_bytes)
-
-        cur = 0
-        field_map = {}
-        for i, fld in enumerate(fields):
-            field_map[fld] = (cur, sizes[i], types[i])
-            cur += field_bytes[i]
-
-        xyz_info = []
-        for ax in ('x', 'y', 'z'):
-            if ax in field_map:
-                xyz_info.append(field_map[ax])
-            else:
-                raise ValueError(f"PCD file is missing '{ax}' field")
-
-        if data_format == 'ascii':
-            lines = []
-            for i in range(num_points):
-                raw = f.readline()
+        fields = header.get('FIELDS', header.get('FIELD', 'x y z')).split()
+        sizes = [int(x) for x in header.get('SIZE', '4 4 4').split()]
+        types = header.get('TYPE', 'F F F').upper().split()
+        counts = [int(x) for x in header.get('COUNT', ' '.join(['1'] * len(fields))).split()]
+        if not len(fields) == len(sizes) == len(types) == len(counts) or len(set(fields)) != len(fields):
+            raise ValueError('Inconsistent PCD FIELDS/SIZE/TYPE/COUNT')
+        dtype_codes = {(4, 'F'): '<f4', (8, 'F'): '<f8'}
+        dtype_codes.update({(size, kind): f'<{kind.lower()}{size}'
+                            for size in (1, 2, 4, 8) for kind in ('I', 'U')})
+        if any(count < 1 for count in counts) or any((size, kind) not in dtype_codes
+                                                    for size, kind in zip(sizes, types)):
+            raise ValueError('Unsupported PCD type/size/count')
+        if any(axis not in fields for axis in ('x', 'y', 'z')):
+            raise ValueError('PCD must contain x, y and z fields')
+        indices = [fields.index(axis) for axis in ('x', 'y', 'z')]
+        if any(counts[index] != 1 for index in indices):
+            raise ValueError('XYZ fields must have COUNT 1')
+        width, height = int(header.get('WIDTH', '0')), int(header.get('HEIGHT', '1'))
+        number = int(header.get('POINTS', str(width * height)))
+        if number < 0 or width < 0 or height < 1:
+            raise ValueError('Invalid PCD point count/dimensions')
+        mode = header['DATA'].lower()
+        if mode == 'ascii':
+            rows = []
+            column_offsets = np.cumsum([0] + counts[:-1])
+            xyz_columns = [column_offsets[index] for index in indices]
+            while len(rows) < number:
+                raw = stream.readline()
                 if not raw:
-                    break
-                lines.append(raw.decode('ascii', errors='ignore').strip())
-            all_values = []
-            for ln in lines:
-                all_values.append([float(v) for v in ln.split()])
-            if not all_values:
-                return np.zeros((0, 3), dtype=np.float64)
-            arr = np.array(all_values, dtype=np.float64)
-            x_idx = fields.index('x')
-            y_idx = fields.index('y')
-            z_idx = fields.index('z')
-            return arr[:, [x_idx, y_idx, z_idx]]
-
-        elif data_format in ('binary', 'binary_compressed'):
-            if data_format == 'binary_compressed':
-                compressed_size_bytes = f.read(4)
-                uncompressed_size_bytes = f.read(4)
-                if len(compressed_size_bytes) < 4 or len(uncompressed_size_bytes) < 4:
-                    raise ValueError("Incomplete binary_compressed PCD header")
-                compressed_size = int.from_bytes(compressed_size_bytes, 'little')
-                uncompressed_size = int.from_bytes(uncompressed_size_bytes, 'little')
-                raw_data = f.read(compressed_size)
-
-                try:
-                    import lzf
-                    raw_data = lzf.decompress(raw_data, uncompressed_size)
-                except ImportError:
-                    try:
-                        raw_data = lzf_decompress_pure(raw_data, uncompressed_size)
-                    except Exception as e:
-                        print(f"Warning: binary_compressed decompression failed: {e}")
-                        sys.exit(1)
-                except Exception as e:
-                    try:
-                        raw_data = lzf_decompress_pure(raw_data, uncompressed_size)
-                    except Exception as e2:
-                        print(f"Warning: lzf decompression failed: {e}; fallback failed: {e2}")
-                        sys.exit(1)
-
-                dtype_map = {
-                    (4, 'F'): np.float32, (8, 'F'): np.float64,
-                    (4, 'U'): np.uint32,  (4, 'I'): np.int32,
-                    (2, 'U'): np.uint16,  (2, 'I'): np.int16,
-                    (1, 'U'): np.uint8,   (1, 'I'): np.int8,
-                }
-                points = np.zeros((num_points, 3), dtype=np.float64)
-                col_offset = 0
-                for i, fld in enumerate(fields):
-                    sz = sizes[i]
-                    dt = dtype_map.get((sz, types[i].upper()), np.float32)
-                    col_bytes = sz * counts[i] * num_points
-                    if fld in ('x', 'y', 'z'):
-                        j = ('x', 'y', 'z').index(fld)
-                        chunk = raw_data[col_offset:col_offset + col_bytes]
-                        points[:, j] = np.frombuffer(chunk, dtype=dt).astype(np.float64)
-                    col_offset += col_bytes
-                return points
-
+                    raise ValueError('Truncated ASCII PCD data')
+                line = raw.decode('ascii').strip()
+                if not line or line.startswith('#'):
+                    continue
+                values = line.split()
+                if len(values) != sum(counts):
+                    raise ValueError('ASCII PCD row has incorrect number of columns')
+                rows.append([float(values[index]) for index in xyz_columns])
+            return np.asarray(rows, dtype=np.float64).reshape(number, 3)
+        point_size = sum(size * count for size, count in zip(sizes, counts))
+        expected_size = point_size * number
+        if mode == 'binary':
+            raw = stream.read(expected_size)
+            if len(raw) != expected_size:
+                raise ValueError('Truncated binary PCD data')
+            dtype = np.dtype([(name, dtype_codes[size, kind], (count,))
+                              for name, size, kind, count in zip(fields, sizes, types, counts)])
+            records = np.frombuffer(raw, dtype=dtype, count=number)
+            return np.column_stack([records[axis][:, 0] for axis in ('x', 'y', 'z')]).astype(np.float64)
+        if mode == 'binary_compressed':
+            import struct
+            sizes_header = stream.read(8)
+            if len(sizes_header) != 8:
+                raise ValueError('Truncated compressed PCD size header')
+            compressed_size, uncompressed_size = struct.unpack('<II', sizes_header)
+            if uncompressed_size != expected_size:
+                raise ValueError('PCD uncompressed size does not match header fields')
+            compressed = stream.read(compressed_size)
+            if len(compressed) != compressed_size:
+                raise ValueError('Truncated compressed PCD data')
+            try:
+                import lzf
+            except ImportError:
+                raw = lzf_decompress_pure(compressed, uncompressed_size)
             else:
-                raw_data = f.read(num_points * point_size)
+                try:
+                    raw = lzf.decompress(compressed, uncompressed_size)
+                except Exception:
+                    raw = None
+                if raw is None or len(raw) != uncompressed_size:
+                    raw = lzf_decompress_pure(compressed, uncompressed_size)
+            result = np.empty((number, 3), dtype=np.float64)
+            offset = 0
+            for name, size, kind, count in zip(fields, sizes, types, counts):
+                block_size = size * count * number
+                if name in ('x', 'y', 'z'):
+                    result[:, ('x', 'y', 'z').index(name)] = np.frombuffer(
+                        raw, dtype=dtype_codes[size, kind], count=number, offset=offset)
+                offset += block_size
+            return result
+        raise ValueError(f'Unsupported PCD data format: {mode}')
 
-            if len(raw_data) < num_points * point_size:
-                print(f"  Warning: incomplete data, expected {num_points * point_size} bytes, "
-                      f"got {len(raw_data)} bytes")
-                num_points = len(raw_data) // point_size
 
-            dtype_map = {
-                (4, 'F'): np.float32, (8, 'F'): np.float64,
-                (4, 'U'): np.uint32,  (4, 'I'): np.int32,
-                (2, 'U'): np.uint16,  (2, 'I'): np.int16,
-                (1, 'U'): np.uint8,   (1, 'I'): np.int8,
-            }
+def workflow_module():
+    if __package__:
+        from . import map_workflow
+    else:
+        import map_workflow
+    return map_workflow
 
-            xyz_dtypes = []
-            for off, sz, typ in xyz_info:
-                dt = dtype_map.get((sz, typ.upper()))
-                if dt is None:
-                    raise ValueError(f"Unsupported field type: size={sz}, type={typ}")
-                xyz_dtypes.append(dt)
 
-            raw_arr = np.frombuffer(raw_data, dtype=np.uint8)
-            actual_points = len(raw_arr) // point_size
-            if actual_points < num_points:
-                print(f"  Warning: expected {num_points} points, got {actual_points} points")
-                num_points = actual_points
-            raw_arr = raw_arr[:num_points * point_size].reshape(num_points, point_size)
+def conversion_config(args):
+    return workflow_module().ConversionConfig(resolution=args.resolution,
+        max_cells=getattr(args, 'max_cells', 20_000_000), lidar_height=args.lidar_height, slice_above=args.slice_above,
+        slice_below=args.slice_below, use_origin_center=args.use_origin_center,
+        occupied_thresh=args.occupied_thresh, free_thresh=args.free_thresh)
 
-            points = np.zeros((num_points, 3), dtype=np.float64)
-            for j, (off, sz, typ) in enumerate(xyz_info):
-                col_bytes = raw_arr[:, off:off + sz].tobytes()
-                points[:, j] = np.frombuffer(col_bytes, dtype=xyz_dtypes[j]).astype(np.float64)
-            return points
-        else:
-            raise ValueError(f"Unsupported PCD data format: {data_format}")
+
+def analysis_config(args, defaults=None):
+    defaults = defaults or workflow_module().AnalysisConfig()
+    values = {}
+    for key in ('robot_radius', 'safety_margin', 'risk_distance', 'risk_weight'):
+        value = getattr(args, key, None)
+        values[key] = getattr(defaults, key) if value is None else value
+    return workflow_module().AnalysisConfig(**values)
 
 
 def convert_pcd_to_pgm(args):
-    """Main conversion pipeline: PCD -> PGM + YAML."""
-    t_start = time.time()
-
-    # 1. Read PCD point cloud
-    print(f"Reading PCD file: {args.input}")
-    points = read_pcd(args.input)
-    total_points = len(points)
-
-    if total_points == 0:
-        print("Error: point cloud is empty.")
-        sys.exit(1)
-
-    valid_coords = np.isfinite(points).all(axis=1)
-    if not valid_coords.all():
-        nan_count = np.sum(~valid_coords)
-        print(f"  Filtered {nan_count} invalid (NaN/Inf) points")
-        points = points[valid_coords]
-        total_points = len(points)
-
-    print(f"  Total points: {total_points:,}")
-
-    # 2. Z-axis slice
-    z_min = args.lidar_height - args.slice_below
-    z_max = args.lidar_height + args.slice_above
-    print(f"  Z-axis slice range: [{z_min:.3f}, {z_max:.3f}] m")
-
-    z_mask = (points[:, 2] >= z_min) & (points[:, 2] <= z_max)
-    sliced_points = points[z_mask]
-    slice_point_count = len(sliced_points)
-    print(f"  Points in slice: {slice_point_count:,} ({slice_point_count / total_points * 100:.1f}%)")
-
-    if slice_point_count == 0:
-        print("Error: no points within Z slice range. Check --lidar-height / --slice-above / --slice-below.")
-        sys.exit(1)
-
-    # 3. Compute map bounds
-    x_min_all = float(points[:, 0].min())
-    x_max_all = float(points[:, 0].max())
-    y_min_all = float(points[:, 1].min())
-    y_max_all = float(points[:, 1].max())
-
-    padding = 1.0
-
-    if args.use_origin_center:
-        x_min = min(x_min_all, 0.0) - padding
-        x_max = max(x_max_all, 0.0) + padding
-        y_min = min(y_min_all, 0.0) - padding
-        y_max = max(y_max_all, 0.0) + padding
-        print(f"  use_origin_center=true: grid includes origin (0,0)")
-        print(f"  Point cloud bbox: [{x_min_all:.2f}, {x_max_all:.2f}] x "
-              f"[{y_min_all:.2f}, {y_max_all:.2f}]")
-        print(f"  Grid bounds:      [{x_min:.2f}, {x_max:.2f}] x "
-              f"[{y_min:.2f}, {y_max:.2f}]")
+    """Backward-compatible conversion entry point, returning an editable document."""
+    workflow = workflow_module()
+    started = time.monotonic()
+    document = workflow.MapDocument(conversion=conversion_config(args),
+        analysis=analysis_config(args))
+    if getattr(args, 'load_package', None):
+        document = workflow.load_package(args.load_package)
+        config = analysis_config(args, document.analysis)
+        if config != document.analysis:
+            document.analyze(config)  # Explicit footprint changes invalidate the stored route.
+    elif getattr(args, 'map_yaml', None):
+        document.occupancy = workflow.load_map(args.map_yaml)
     else:
-        x_min = x_min_all - padding
-        x_max = x_max_all + padding
-        y_min = y_min_all - padding
-        y_max = y_max_all + padding
-        print(f"  use_origin_center=false: using bbox min corner")
-
-    # 4. Compute grid dimensions
-    width = int(np.ceil((x_max - x_min) / args.resolution))
-    height = int(np.ceil((y_max - y_min) / args.resolution))
-
-    print(f"  Map dimensions: {width} x {height} (cells)")
-    print(f"  Physical size:  {width * args.resolution:.2f} x {height * args.resolution:.2f} (m)")
-
-    # 5. Populate occupancy grid (205=unknown, 254=free, 0=occupied)
-    grid = np.full((height, width), 205, dtype=np.uint8)
-
-    gx_all = ((points[:, 0] - x_min) / args.resolution).astype(np.int32)
-    gy_all = ((points[:, 1] - y_min) / args.resolution).astype(np.int32)
-    valid_all = (gx_all >= 0) & (gx_all < width) & (gy_all >= 0) & (gy_all < height)
-    grid[gy_all[valid_all], gx_all[valid_all]] = 254
-
-    gx_slice = ((sliced_points[:, 0] - x_min) / args.resolution).astype(np.int32)
-    gy_slice = ((sliced_points[:, 1] - y_min) / args.resolution).astype(np.int32)
-    valid_slice = (gx_slice >= 0) & (gx_slice < width) & (gy_slice >= 0) & (gy_slice < height)
-    grid[gy_slice[valid_slice], gx_slice[valid_slice]] = 0
-
-    occupied_count = int(np.sum(grid == 0))
-    free_count = int(np.sum(grid == 254))
-    unknown_count = int(np.sum(grid == 205))
-    total_cells = width * height
-
-    # 6. Write binary PGM (P5)
-    pgm_path = args.output + '.pgm'
-    print(f"\nWriting PGM: {pgm_path}")
-
-    with open(pgm_path, 'wb') as f:
-        header = f'P5\n{width} {height}\n255\n'.encode('ascii')
-        f.write(header)
-        f.write(np.flipud(grid).tobytes())
-
-    pgm_size_kb = os.path.getsize(pgm_path) / 1024.0
-
-    # 7. Write YAML configuration
-    yaml_path = args.output + '.yaml'
-    pgm_filename = os.path.basename(pgm_path)
-    print(f"Writing YAML: {yaml_path}")
-
-    with open(yaml_path, 'w') as f:
-        f.write(f'image: {pgm_filename}\n')
-        f.write(f'resolution: {args.resolution}\n')
-        f.write(f'origin: [{x_min:.6f}, {y_min:.6f}, 0.0]\n')
-        f.write(f'negate: 0\n')
-        f.write(f'occupied_thresh: {args.occupied_thresh}\n')
-        f.write(f'free_thresh: {args.free_thresh}\n')
-
-    # 8. Print summary statistics
-    t_elapsed = time.time() - t_start
-    print()
-    print("=" * 60)
-    print("  Conversion Complete - Map Statistics")
-    print("=" * 60)
-    print(f"  Input file:      {args.input}")
-    print(f"  Output PGM:      {pgm_path} ({pgm_size_kb:.1f} KB)")
-    print(f"  Output YAML:     {yaml_path}")
-    print(f"  {'-' * 56}")
-    print(f"  Total points:    {total_points:>14,}")
-    print(f"  Sliced points:   {slice_point_count:>14,}"
-          f"  ({slice_point_count / total_points * 100:.1f}%)")
-    print(f"  {'-' * 56}")
-    print(f"  Resolution:      {args.resolution:.4f} m/cell")
-    print(f"  Dimensions:      {width} x {height} cells")
-    print(f"  Physical range:  {width * args.resolution:.2f} x"
-          f" {height * args.resolution:.2f} m")
-    print(f"  Area:            {width * height * args.resolution ** 2:.2f} m^2")
-    print(f"  {'-' * 56}")
-    print(f"  Occupied (0):    {occupied_count:>14,}"
-          f"  ({occupied_count / total_cells * 100:.1f}%)")
-    print(f"  Free (254):      {free_count:>14,}"
-          f"  ({free_count / total_cells * 100:.1f}%)")
-    print(f"  Unknown (205):   {unknown_count:>14,}"
-          f"  ({unknown_count / total_cells * 100:.1f}%)")
-    print(f"  {'-' * 56}")
-    print(f"  Z slice range:   [{z_min:.3f}, {z_max:.3f}] m")
-    print(f"  Map origin:      ({x_min:.4f}, {y_min:.4f})")
-    if args.use_origin_center:
-        origin_gx = int((0.0 - x_min) / args.resolution)
-        origin_gy = int((0.0 - y_min) / args.resolution)
-        print(f"  Origin (0,0) cell: ({origin_gx}, {origin_gy})")
-    print(f"  {'-' * 56}")
-    print(f"  Elapsed:         {t_elapsed:.2f} s")
-    print("=" * 60)
+        print(f'Reading PCD: {args.input}')
+        document.import_pcd(args.input)
+        document.convert()
+    workflow.export_map(document.occupancy, args.output)
+    occupied, free, unknown = document.occupancy.classify()
+    print(f'Map: {document.occupancy.grid.shape[1]} x {document.occupancy.grid.shape[0]}, '
+          f'resolution {document.occupancy.resolution:g} m')
+    print(f'Occupied: {occupied.sum():,}; free: {free.sum():,}; unknown: {unknown.sum():,}')
+    if getattr(args, 'start', None) is not None:
+        route = document.plan(tuple(args.start), tuple(args.goal))
+        print(f'A*: {route.length:.3f} m, weighted cost {route.cost:.3f}, {route.expanded} expanded')
+    if getattr(args, 'package', None):
+        document.save_package(args.package, overwrite=getattr(args, 'overwrite_package', False))
+        print(f'Map package: {args.package}')
+    print(f'Output: {args.output}.pgm + {args.output}.yaml ({time.monotonic() - started:.2f} s)')
+    return document
 
 
 def main():
@@ -362,12 +240,13 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
-    parser.add_argument('input',
-                        help='Input PCD file path')
+    parser.add_argument('input', nargs='?',
+                        help='Input PCD file path (optional with --gui or --load-package)')
     parser.add_argument('-o', '--output', default=None,
                         help='Output file prefix (default: input stem)')
     parser.add_argument('-r', '--resolution', type=float, default=0.05,
                         help='Grid resolution in meters (default: 0.05)')
+    parser.add_argument('--max-cells', type=int, default=20_000_000, help='Maximum output grid cells')
     parser.add_argument('--lidar-height', type=float, default=0.545,
                         help='Sensor mounting height in meters (default: 0.545)')
     parser.add_argument('--slice-above', type=float, default=1.5,
@@ -385,36 +264,56 @@ def main():
                         action='store_false',
                         help='Use bounding box min corner as origin')
 
+    parser.add_argument('--gui', action='store_true', help='Open graphical map editor')
+    parser.add_argument('--package', help='Save a complete map package to this directory')
+    parser.add_argument('--load-package', help='Load a previously saved map package')
+    parser.add_argument('--map-yaml', help='Load an existing PGM via its companion YAML')
+    parser.add_argument('--overwrite-package', action='store_true', help='Explicitly replace an existing map package')
+    parser.add_argument('--robot-radius', type=float, default=None, help='Circular robot radius in meters (default: 0.20; package: saved value)')
+    parser.add_argument('--safety-margin', type=float, default=None, help='Additional clearance in meters (default: 0.05; package: saved value)')
+    parser.add_argument('--risk-distance', type=float, default=None, help='Risk falloff distance beyond footprint (default: 0.80; package: saved value)')
+    parser.add_argument('--risk-weight', type=float, default=None, help='Nonnegative risk penalty for A* (default: 4.0; package: saved value)')
+    parser.add_argument('--start', type=float, nargs=2, metavar=('X', 'Y'), help='A* start in world meters')
+    parser.add_argument('--goal', type=float, nargs=2, metavar=('X', 'Y'), help='A* goal in world meters')
     args = parser.parse_args()
-
-    if not os.path.isfile(args.input):
-        print(f"Error: input file does not exist: {args.input}")
-        sys.exit(1)
-
+    if bool(args.start is not None) != bool(args.goal is not None):
+        parser.error('--start and --goal must be supplied together')
+    if sum(bool(value) for value in (args.input, args.load_package, args.map_yaml)) > 1:
+        parser.error('Choose only one of PCD input, --load-package, or --map-yaml')
+    if not args.input and not args.load_package and not args.map_yaml and not args.gui:
+        parser.error('Input PCD is required unless --gui or --load-package is used')
+    if args.input and not os.path.isfile(args.input):
+        parser.error(f'Input PCD does not exist: {args.input}')
+    workflow = workflow_module()
+    try:
+        config = conversion_config(args)
+        config.validate()
+        analysis = analysis_config(args)
+        analysis.validate()
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.gui:
+        if args.map_yaml:
+            parser.error('With --gui, use the Load PGM/YAML button')
+        if args.package or args.start is not None or args.output:
+            parser.error('With --gui, use the GUI to export, save packages and select endpoints')
+        try:
+            if __package__:
+                from .map_editor import launch_gui
+            else:
+                from map_editor import launch_gui
+            launch_gui(args.input, args.load_package, config, analysis)
+        except (ImportError, RuntimeError) as exc:
+            parser.exit(1, f'GUI unavailable: {exc}\n')
+        return
     if args.output is None:
-        args.output = os.path.splitext(args.input)[0]
-
-    if args.resolution <= 0:
-        print("Error: --resolution must be > 0")
-        sys.exit(1)
-    if args.lidar_height < 0:
-        print("Error: --lidar-height must be >= 0")
-        sys.exit(1)
-    if args.slice_above < 0 or args.slice_below < 0:
-        print("Error: --slice-above / --slice-below must be >= 0")
-        sys.exit(1)
-    if args.occupied_thresh < 0 or args.occupied_thresh > 1:
-        print("Error: --occupied-thresh must be in [0, 1]")
-        sys.exit(1)
-    if args.free_thresh < 0 or args.free_thresh > 1:
-        print("Error: --free-thresh must be in [0, 1]")
-        sys.exit(1)
-
-    output_dir = os.path.dirname(args.output)
-    if output_dir and not os.path.isdir(output_dir):
-        os.makedirs(output_dir, exist_ok=True)
-
-    convert_pcd_to_pgm(args)
+        args.output = (os.path.splitext(args.input)[0] if args.input else
+                       os.path.splitext(args.map_yaml)[0] + '_analyzed' if args.map_yaml else
+                       os.path.join(args.load_package, 'export'))
+    try:
+        convert_pcd_to_pgm(args)
+    except (OSError, ValueError, KeyError, ImportError) as exc:
+        parser.exit(1, f'Error: {exc}\n')
 
 
 if __name__ == '__main__':

@@ -78,4 +78,5 @@ ros2_ws/scripts/mock_depth_publisher.py
 docs/agent-index/
 AGENTS.md
 scripts/as2_launch_al_ilqr.sh
-scripts/start_odin_ros2.sh
+scripts/start_odin_ros2.shfigures/*.gif
+figures/*.gif

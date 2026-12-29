@@ -66,16 +66,20 @@ def test_index_page_served(served):
     assert status == 200
     assert headers["Content-Type"].startswith("text/html")
     assert b"<canvas" in body
+    assert b'id="odinCard"' not in body
+    assert b'data-panel="odinCard"' not in body
 
 
 def test_state_endpoint_returns_pose_mission_and_safety(served):
     hub, _, base = served
     hub.console.set_pose(0.5, 0.25, 0.0)
+    hub.console.set_path("local", [(0.5, 0.25), (0.8, 0.25)])
     status, _, body = get(base + "/api/state")
     payload = json.loads(body)
     assert status == 200
     assert payload["pose"]["x"] == 0.5
     assert payload["map"] is None
+    assert payload["paths"]["local"]["points"] == [[0.5, 0.25], [0.8, 0.25]]
     assert payload["mission"] == {"status": None}
     assert "alarm" in payload["safety"]
 
@@ -89,16 +93,84 @@ def test_map_png_404_until_map_received(served):
     assert status == 200
     assert headers["Content-Type"] == "image/png"
     assert body[:8] == b"\x89PNG\r\n\x1a\n"
-    assert headers["ETag"] == '"1"'
+    assert headers["ETag"] == '"static-1"'
 
 
 def test_map_png_conditional_request_returns_304(served):
     hub, _, base = served
     hub.console.set_map(1, 1, 0.1, 0.0, 0.0, array.array("b", [0]))
-    req = urllib.request.Request(base + "/api/map.png", headers={"If-None-Match": '"1"'})
+    req = urllib.request.Request(base + "/api/map.png", headers={"If-None-Match": '"static-1"'})
     with pytest.raises(urllib.error.HTTPError) as err:
         urllib.request.urlopen(req, timeout=5)
     assert err.value.code == 304
+
+
+def test_map_png_source_query_and_etag_are_isolated(served):
+    hub, _, base = served
+    hub.console.set_map(1, 1, 0.1, 0.0, 0.0, array.array("b", [0]), source="static")
+    hub.console.set_map(2, 1, 0.1, 1.0, 0.0,
+                        array.array("b", [100, 0]), source="live")
+    status, _, body = get(base + "/api/map/state")
+    sources = json.loads(body)["maps"]
+    live_version = sources["live"]["version"]
+
+    status, headers, body = get(base + "/api/map.png?source=live")
+    assert status == 200
+    assert headers["ETag"] == '"live-{}"'.format(live_version)
+    assert body.startswith(b"\x89PNG")
+    req = urllib.request.Request(
+        base + "/api/map.png?source=live",
+        headers={"If-None-Match": headers["ETag"]})
+    with pytest.raises(urllib.error.HTTPError) as err:
+        urllib.request.urlopen(req, timeout=5)
+    assert err.value.code == 304
+
+
+def test_mapping_and_map_source_endpoints(served):
+    hub, _, base = served
+    hub.live_grid.set_available(True)
+    status, result = post(base + "/api/map/mapping", {"enabled": True})
+    assert status == 200 and result["mapping"]["enabled"] is True
+
+    hub.console.set_map(1, 1, 0.1, 0.0, 0.0,
+                        array.array("b", [0]), source="static")
+    hub.console.set_map(1, 1, 0.1, 2.0, 3.0,
+                        array.array("b", [100]), source="live")
+    status, result = post(base + "/api/map/select", {"source": "live"})
+    assert status == 200 and result["map_sources"]["selected"] == "live"
+    assert json.loads(get(base + "/api/state")[2])["map"]["source"] == "live"
+
+    status, result = post(base + "/api/map/clear", {})
+    assert status == 200
+    assert result["map_sources"]["selected"] == "static"
+    assert result["map_sources"]["live"] is None
+
+
+def test_save_live_map_endpoint_writes_pgm_and_yaml(tmp_path):
+    from dataclasses import replace
+
+    hub = MonitorStateHub()
+    hub.runtime = replace(hub.runtime, repo_root=str(tmp_path), robot="d1")
+    hub.live_grid.set_available(True)
+    hub.live_grid.set_enabled(True)
+    hub.live_grid.update([[2.0, 0.0, 0.0]], (0.0, 0.0, 0.0))
+    server = make_server("127.0.0.1", 0, hub, enable_tls=False)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = "http://127.0.0.1:{}".format(server.server_address[1])
+        status, result = post(base + "/api/map/save", {"name": "d1_web_test"})
+        assert status == 200 and result["ok"] is True
+        maps_dir = tmp_path / "ddt_ws/src/map_planner/maps"
+        assert (maps_dir / "d1_web_test.pgm").is_file()
+        assert (maps_dir / "d1_web_test.yaml").is_file()
+        assert result["saved"]["yaml"] == str(maps_dir / "d1_web_test.yaml")
+        status, result = post(base + "/api/map/save", {"name": "../escape"})
+        assert status == 400 and result["ok"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
 
 
 def test_camera_frame_204_without_frames(served):
@@ -321,3 +393,40 @@ def test_stack_state_lists_sru_policies_and_accepts_sru_start(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_capture_http_interlocks(served, monkeypatch):
+    hub, _, base = served
+    monkeypatch.setattr(hub.stack, 'status', lambda: {'job': None, 'session_active': True})
+    state = json.loads(get(base + '/api/stack/state')[2])['pair_capture']
+    assert state['phase'] == 'idle' and not state['active']
+    status, res = post(base + '/api/map/pair/start', {'name': 'room'})
+    assert status == 400 and '导航' in res['error']
+    assert post(base + '/api/map/pair/save', {'session': 'old'})[0] == 400
+    monkeypatch.setattr(hub.pair_capture, 'status', lambda: {'active': True})
+    status, res = post(base + '/api/stack/start', {'map': 'empty'})
+    assert status == 400 and '采集' in res['error']
+
+
+def test_odin_switch_api_rejects_configuration(served, monkeypatch):
+    hub, _, base = served
+    calls = []
+    monkeypatch.setattr(hub, '_check_odin_idle', lambda: None)
+    monkeypatch.setattr(hub.odin, 'status', lambda: dict(ok=True, state='stopped'))
+    monkeypatch.setattr(hub.odin, 'start', lambda: calls.append('start') or dict(ok=True, state='starting'))
+    monkeypatch.setattr(hub.odin, 'stop', lambda: calls.append('stop') or dict(ok=True, state='stopping'))
+    assert json.loads(get(base + '/api/odin/state')[2])['state'] == 'stopped'
+    assert calls == []  # Loading the page/status cannot start the driver.
+    assert post(base + '/api/odin/start', {'custom_map_mode': 1})[0] == 400
+    assert calls == []
+    assert post(base + '/api/odin/start') == (200, dict(ok=True, state='starting'))
+    assert post(base + '/api/odin/stop') == (200, dict(ok=True, state='stopping'))
+    assert calls == ['start', 'stop']
+
+
+def test_odin_stop_blocked_while_recording(served, monkeypatch):
+    hub, _, base = served
+    monkeypatch.setattr(hub.recorder, 'status', lambda: {'active': True})
+    monkeypatch.setattr(hub.odin, 'stop', lambda: pytest.fail('must not stop active operation'))
+    status, result = post(base + '/api/odin/stop')
+    assert status == 400 and '录包' in result['error']

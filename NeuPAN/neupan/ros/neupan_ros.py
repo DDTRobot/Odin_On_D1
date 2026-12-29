@@ -617,10 +617,6 @@ class neupan_core:
         # watchdog never noticed).
         try:
             rospy.loginfo_once("initial Path Received")
-            self.ref_path_pub.publish(
-                self.generate_path_msg(self.neupan_planner.initial_path)
-            )
-
             if self.obstacle_points is None:
                 rospy.logwarn_throttle(
                     1, "No obstacle points, only path tracking task will be performed"
@@ -714,22 +710,15 @@ class neupan_core:
                         npts = pan.perf_n_points
                         rospy.loginfo_throttle(
                             2.0,
-                            "[perf] solve={:.1f}ms | pf={:.1f}ms dune={:.1f}ms "
-                            "nrmp={:.1f}ms | pts in={} dune_out={} nrmp_in={} "
-                            "| min_dist={:.3f} | iter={} iters_run={}".format(
-                                self._last_solve_sec * 1000.0,
-                                perf["point_flow_ms"],
-                                perf["dune_ms"],
-                                perf["nrmp_ms"],
-                                npts["input"],
-                                npts["dune_out"],
-                                npts["nrmp_in"],
-                                float(self.neupan_planner.min_distance)
-                                if hasattr(self.neupan_planner, "min_distance")
-                                else -1.0,
-                                getattr(pan, "iter_num", -1),
-                                getattr(pan, "perf_iters", -1),
-                            ),
+                            "[perf] solve=%.1fms | pf=%.1fms dune=%.1fms "
+                            "nrmp=%.1fms | pts in=%s dune_out=%s nrmp_in=%s "
+                            "| min_dist=%.3f | iter=%s iters_run=%s",
+                            self._last_solve_sec * 1000.0,
+                            perf["point_flow_ms"], perf["dune_ms"], perf["nrmp_ms"],
+                            npts["input"], npts["dune_out"], npts["nrmp_in"],
+                            float(self.neupan_planner.min_distance)
+                            if hasattr(self.neupan_planner, "min_distance") else -1.0,
+                            getattr(pan, "iter_num", -1), getattr(pan, "perf_iters", -1),
                         )
                 except Exception:
                     pass
@@ -781,26 +770,14 @@ class neupan_core:
                     action = self._apply_output_gain(action)
 
 
-            visualization_start_t = time.perf_counter()
-            opt_states = info.get("opt_state_list")
-            if opt_states:
-                self.plan_pub.publish(self.generate_path_msg(opt_states))
-            ref_states = info.get("ref_state_list")
-            if ref_states:
-                self.ref_state_pub.publish(self.generate_path_msg(ref_states))
+            # A validated control result must reach the chassis before optional
+            # path/marker serialization. Never replay a cached command on a timer.
             if not info["arrive"] or first_arrive:
                 if not self._publish_control_velocity(action, control_token):
                     self._publish_control_trace("IDLE")
                     return
 
-            self.point_markers_pub_dune.publish(self.generate_dune_points_markers_msg())
-            self.point_markers_pub_nrmp.publish(self.generate_nrmp_points_markers_msg())
-            self.robot_marker_pub.publish(self.generate_robot_marker_msg())
-            # Covers path/ref/marker serialization and ROS publication after the
-            # action is known. It is observational only; output cmd is unchanged.
-            self._trace_visualization_ms = (
-                (time.perf_counter() - visualization_start_t) * 1000.0
-            )
+            self._publish_visualizations(info)
             self._publish_control_trace(control_mode, raw_action, action, info)
 
             if info["stop"]:
@@ -819,6 +796,35 @@ class neupan_core:
                 logger.exception("main control loop failed")
                 self.vel_pub.publish(Twist())
 
+
+    @staticmethod
+    def _has_visualization_subscribers(publisher):
+        count = getattr(publisher, "get_num_connections", None)
+        return count is None or count() > 0
+
+    def _publish_visualizations(self, info):
+        """Optional diagnostics cannot delay this cycle's velocity or stop it."""
+        started = time.perf_counter()
+        try:
+            for publisher, states in (
+                (self.ref_path_pub, self.neupan_planner.initial_path),
+                (self.plan_pub, info.get("opt_state_list")),
+                (self.ref_state_pub, info.get("ref_state_list")),
+            ):
+                if states and self._has_visualization_subscribers(publisher):
+                    publisher.publish(self.generate_path_msg(states))
+            for publisher, builder in (
+                (self.point_markers_pub_dune, self.generate_dune_points_markers_msg),
+                (self.point_markers_pub_nrmp, self.generate_nrmp_points_markers_msg),
+                (self.robot_marker_pub, self.generate_robot_marker_msg),
+            ):
+                if self._has_visualization_subscribers(publisher):
+                    publisher.publish(builder())
+        except Exception as exc:
+            # A failed RViz message is not invalid sensor data or a control fault.
+            rospy.logwarn_throttle(5.0, "NeuPAN visualization skipped: %s", exc)
+        finally:
+            self._trace_visualization_ms = (time.perf_counter() - started) * 1000.0
 
     def _trace_age_sec(self, stamp):
         """Wall-clock age for a callback timestamp; ``None`` means unseen."""
@@ -859,6 +865,9 @@ class neupan_core:
             "sleep_ms": round(self._trace_sleep_ms, 3),
             "scan_cb_ms": round(self._trace_scan_cb_ms, 3),
             "scan_age_sec": self._trace_age_sec(self._last_scan_t),
+            "scan_processed_age_sec": (
+                None if self._last_scan_ok_mono is None else
+                max(0.0, time.monotonic() - self._last_scan_ok_mono)),
             "odom_age_sec": self._trace_age_sec(self._last_odom_t),
             "scan_points": self._last_scan_points,
             "raw_v": raw_v,
@@ -1871,7 +1880,8 @@ class neupan_core:
         )
         return self._last_cmd_v, self._last_cmd_w
 
-    # generate ros message
+    # ROS 2 message setters require float fields (not integers or np.float32).
+    # Convert at the message boundary; keep planner arrays and values unchanged.
     def generate_path_msg(self, path_list):
 
         path = Path()
@@ -1882,8 +1892,8 @@ class neupan_core:
             ps = PoseStamped()
             ps.header.frame_id = self.config["frame"]["map"]
 
-            ps.pose.position.x = point[0, 0]
-            ps.pose.position.y = point[1, 0]
+            ps.pose.position.x = float(point[0, 0])
+            ps.pose.position.y = float(point[1, 0])
             ps.pose.orientation = self.yaw_to_quat(point[2, 0])
 
             path.poses.append(ps)
@@ -1905,8 +1915,8 @@ class neupan_core:
         else:
             action = Twist()
 
-            action.linear.x = speed
-            action.angular.z = steer
+            action.linear.x = float(speed)
+            action.angular.z = float(steer)
             if np.shape(vel)[0] > 2:
                 action.linear.y = float(vel[2, 0])
 
@@ -1927,9 +1937,9 @@ class neupan_core:
                 marker.header.frame_id = self.config["frame"]["map"]
                 marker.header.stamp = rospy.get_rostime()
 
-                marker.scale.x = self.config["marker_size"]
-                marker.scale.y = self.config["marker_size"]
-                marker.scale.z = self.config["marker_size"]
+                marker.scale.x = float(self.config["marker_size"])
+                marker.scale.y = float(self.config["marker_size"])
+                marker.scale.z = float(self.config["marker_size"])
                 marker.color.a = 1.0
 
                 marker.color.r = 160 / 255
@@ -1938,8 +1948,8 @@ class neupan_core:
 
                 marker.id = index
                 marker.type = 1
-                marker.pose.position.x = point[0]
-                marker.pose.position.y = point[1]
+                marker.pose.position.x = float(point[0])
+                marker.pose.position.y = float(point[1])
                 marker.pose.position.z = 0.3
                 marker.pose.orientation = Quaternion()
 
@@ -1962,9 +1972,9 @@ class neupan_core:
                 marker.header.frame_id = self.config["frame"]["map"]
                 marker.header.stamp = rospy.get_rostime()
 
-                marker.scale.x = self.config["marker_size"]
-                marker.scale.y = self.config["marker_size"]
-                marker.scale.z = self.config["marker_size"]
+                marker.scale.x = float(self.config["marker_size"])
+                marker.scale.y = float(self.config["marker_size"])
+                marker.scale.z = float(self.config["marker_size"])
                 marker.color.a = 1.0
 
                 marker.color.r = 255 / 255
@@ -1973,8 +1983,8 @@ class neupan_core:
 
                 marker.id = index
                 marker.type = 1
-                marker.pose.position.x = point[0]
-                marker.pose.position.y = point[1]
+                marker.pose.position.x = float(point[0])
+                marker.pose.position.y = float(point[1])
                 marker.pose.position.z = 0.3
                 marker.pose.orientation = Quaternion()
 
@@ -2001,9 +2011,9 @@ class neupan_core:
             width = self.neupan_planner.robot.width
             wheelbase = self.neupan_planner.robot.wheelbase
 
-            marker.scale.x = length
-            marker.scale.y = width
-            marker.scale.z = self.config["marker_z"]
+            marker.scale.x = float(length)
+            marker.scale.y = float(width)
+            marker.scale.z = float(self.config["marker_z"])
 
             marker.type = 1
 
@@ -2019,9 +2029,9 @@ class neupan_core:
                 marker_x = x
                 marker_y = y
 
-            marker.pose.position.x = marker_x
-            marker.pose.position.y = marker_y
-            marker.pose.position.z = 0
+            marker.pose.position.x = float(marker_x)
+            marker.pose.position.y = float(marker_y)
+            marker.pose.position.z = 0.0
             marker.pose.orientation = self.yaw_to_quat(self.robot_state[2, 0])
 
         return marker
@@ -2031,10 +2041,10 @@ class neupan_core:
 
         quater = Quaternion()
 
-        quater.x = 0
-        quater.y = 0
-        quater.z = sin(yaw / 2)
-        quater.w = cos(yaw / 2)
+        quater.x = 0.0
+        quater.y = 0.0
+        quater.z = sin(float(yaw) / 2)
+        quater.w = cos(float(yaw) / 2)
 
         return quater
 

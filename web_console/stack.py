@@ -1,4 +1,4 @@
-"""Start and stop the SW01 navigation stack by running the existing launcher scripts."""
+"""Start and stop the selected robot navigation stack by running the existing launcher scripts."""
 
 import os
 import re
@@ -8,6 +8,8 @@ import threading
 import time
 from collections import deque
 from typing import Callable, Optional
+
+from web_console.runtime import RobotRuntime
 
 MODES = ("replan_periodic", "escape", "neupan_only")
 PLANNERS = ("neupan", "sru")
@@ -54,14 +56,18 @@ class NavStack:
     def __init__(self, repo_root: str, maps_dir: Optional[str] = None, reloc_dir: Optional[str] = None,
                  start_script: Optional[str] = None, stop_script: Optional[str] = None,
                  session_active: Optional[Callable[[], bool]] = None,
-                 has_tmux: Optional[Callable[[], bool]] = None, sru_models_dir: Optional[str] = None):
+                 has_tmux: Optional[Callable[[], bool]] = None, sru_models_dir: Optional[str] = None,
+                 runtime: Optional[RobotRuntime] = None):
         self.repo_root = repo_root
+        self.runtime = runtime or RobotRuntime.resolve(repo_root)
+        self.session = self.runtime.session
+        self.planners = self.runtime.planners
         self.sru_models_dir = sru_models_dir or os.path.join(repo_root, "sru", "models")
-        self.maps_dir = maps_dir or os.path.join(repo_root, "ros2_ws", "src", "map_planner", "maps")
+        self.maps_dir = maps_dir or self.runtime.maps_dir
         self.reloc_dir = reloc_dir or os.path.join(repo_root, "customer_file")
-        self.start_script = start_script or os.path.join(repo_root, "scripts", "ons2_sw01.sh")
-        self.stop_script = stop_script or os.path.join(repo_root, "scripts", "ons2_sw01_stop.sh")
-        self._session_active = session_active or (lambda: tmux_session_active(SESSION))
+        self.start_script = start_script or os.path.join(repo_root, "scripts", "ons2_" + self.runtime.robot + ".sh")
+        self.stop_script = stop_script or os.path.join(repo_root, "scripts", "ons2_" + self.runtime.robot + "_stop.sh")
+        self._session_active = session_active or (lambda: tmux_session_active(self.session))
         self._has_tmux = has_tmux or (lambda: shutil.which("tmux") is not None)
         self._lock = threading.Lock()
         self._job: Optional[_Job] = None
@@ -72,14 +78,22 @@ class NavStack:
             return maps
         for fname in sorted(os.listdir(self.maps_dir)):
             name, ext = os.path.splitext(fname)
-            if ext != ".yaml" or name in EXCLUDED_MAPS:
+            if ext != ".yaml" or (name in EXCLUDED_MAPS and self.runtime.robot != "d1"):
                 continue
             if not os.path.isfile(os.path.join(self.maps_dir, name + ".pgm")):
                 continue
-            maps.append({"name": name, "reloc": os.path.isfile(os.path.join(self.reloc_dir, name + ".bin"))})
+            maps.append({"name": name, "label": "无地图（空地图）" if name == "empty" else name, "reloc": os.path.isfile(os.path.join(self.reloc_dir, name + ".bin"))})
+        pairs = os.path.join(self.maps_dir, 'pairs')
+        if self.runtime.robot == 'd1' and os.path.isdir(pairs):
+            for name in sorted(os.listdir(pairs)):
+                if (re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]{0,63}', name) and
+                        os.path.isfile(os.path.join(pairs, name, 'manifest.json'))):
+                    maps.append({'name': 'pair:' + name, 'label': name + '（Odin 双地图）', 'reloc': True})
         return maps
 
     def list_sru_policies(self):
+        if self.runtime.robot == "d1":
+            return []
         return [{"name": name, "file": fname, "available": os.path.isfile(os.path.join(self.sru_models_dir, fname))}
                 for name, fname in SRU_POLICIES.items()]
 
@@ -89,9 +103,11 @@ class NavStack:
             raise ValueError("未知地图：{}".format(map_name))
         if navigation_mode not in MODES:
             raise ValueError("未知导航模式：{}".format(navigation_mode))
-        if planner not in PLANNERS:
+        if planner not in self.planners:
             raise ValueError("未知局部规划器：{}".format(planner))
-        cmd = ["bash", self.start_script, "--map={}".format(map_name), "--navigation-mode={}".format(navigation_mode)]
+        map_arg = ("--pair=" + map_name[5:] if self.runtime.robot == "d1" and map_name.startswith("pair:")
+                   else "--map=" + map_name)
+        cmd = ["bash", self.start_script, map_arg, "--navigation-mode={}".format(navigation_mode)]
         if planner == "sru":
             policy = {p["name"]: p for p in self.list_sru_policies()}.get(sru_policy)
             if policy is None:
@@ -104,7 +120,7 @@ class NavStack:
         with self._lock:
             self._ensure_idle()
             if self._session_active():
-                raise ValueError("导航已在运行（tmux 会话 {} 已存在），请先停止".format(SESSION))
+                raise ValueError("导航已在运行（tmux 会话 {} 已存在），请先停止".format(self.session))
             self._job = self._spawn(_Job("start", map_name, navigation_mode, planner, sru_policy), cmd)
         label = "SRU/{}".format(sru_policy) if planner == "sru" else "NeuPAN"
         return {"ok": True, "message": "开始启动导航：{} / {} / {}".format(map_name, navigation_mode, label)}
@@ -120,6 +136,7 @@ class NavStack:
         job = self._job
         active = self._session_active()
         return {"state": self._state(job, active), "session_active": active, "tmux": self._has_tmux(),
+                "robot": self.runtime.robot, "session": self.session,
                 "job": job.summary() if job else None,
                 "log": list(job.lines)[-200:] if job else []}
 
@@ -127,6 +144,8 @@ class NavStack:
         job = self._job
         if job is not None and job.kind == "start" and job.map:
             cand = os.path.join(self.maps_dir, job.map + ".yaml")
+            if self.runtime.robot == "d1" and job.map.startswith("pair:"):
+                cand = os.path.join(self.maps_dir, "pairs", job.map[5:], "grid.yaml")
             if os.path.isfile(cand):
                 return cand
         if not self._session_active():
@@ -157,7 +176,11 @@ class NavStack:
         return "running" if active else "stopped"
 
     def _spawn(self, job, cmd):
-        proc = subprocess.Popen(cmd, cwd=self.repo_root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        env = os.environ.copy()
+        env['ROS_DOMAIN_ID'] = self.runtime.domain
+        if self.runtime.robot == 'd1':
+            env['D1_CHASSIS_NAMESPACE'] = self.runtime.namespace
+        proc = subprocess.Popen(cmd, env=env, cwd=self.repo_root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
                                 bufsize=1, start_new_session=True)
 

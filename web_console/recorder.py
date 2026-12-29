@@ -1,4 +1,4 @@
-"""Record ROS 2 bags on the SW01 host in a dedicated tmux session that survives console restarts."""
+"""Record ROS 2 bags on the selected robot host in a dedicated tmux session that survives console restarts."""
 
 import json
 import os
@@ -9,6 +9,8 @@ import subprocess
 import threading
 import time
 from typing import Callable, Dict, List, Optional
+
+from web_console.runtime import RobotRuntime
 
 SESSION = "ons2_bag"
 TOPIC_RE = re.compile(r"^/[A-Za-z0-9_/]+$")
@@ -81,10 +83,30 @@ def bag_dir_name(name: str) -> str:
     return cleaned[:40] or "bag"
 
 
-def build_record_cmd(repo_root: str, out_dir: str, topics: List[str], domain: str = "98") -> str:
-    return "source /opt/ros/jazzy/setup.bash && source {} && export ROS_DOMAIN_ID={} && ros2 bag record -o {} {}".format(
-        shlex.quote(os.path.join(repo_root, "ros2_ws", "install", "setup.bash")), shlex.quote(str(domain)),
-        shlex.quote(out_dir), " ".join(shlex.quote(t) for t in topics))
+def robot_presets(runtime):
+    presets = {key: {"label": value["label"], "topics": list(value["topics"])}
+               for key, value in PRESETS.items()}
+    if runtime.robot == 'd1':
+        bridge = '/' + runtime.namespace + '/user_command_node'
+        for preset in presets.values():
+            preset['topics'] = [t for t in preset['topics']
+                                if not t.startswith('/sw01_') and t != '/rosout_agg'
+                                and not t.startswith('/neupan/nav_path/')]
+        extras = [bridge + '/cmd_sent', bridge + '/motion_enabled',
+                  '/' + runtime.namespace + '/command/user_command', '/emergency_stop']
+        for key in ('light', 'total', 'nav'):
+            presets[key]['topics'] += extras
+        presets['total']['topics'] += ['/neupan/nav_path/_action/status',
+                                      '/neupan/nav_path/_action/feedback']
+    return presets
+
+
+def build_record_cmd(repo_root: str, out_dir: str, topics: List[str], domain: str = "98",
+                     runtime: Optional[RobotRuntime] = None) -> str:
+    runtime = runtime or RobotRuntime.resolve(repo_root)
+    return "source {} && source {} && export ROS_DOMAIN_ID={} && exec ros2 bag record -o {} --include-hidden-topics {}".format(
+        shlex.quote('/opt/ros/' + runtime.distro + '/setup.bash'), shlex.quote(runtime.setup_file),
+        shlex.quote(str(domain)), shlex.quote(out_dir), " ".join(shlex.quote(t) for t in topics))
 
 
 def _default_run(cmd):
@@ -104,10 +126,14 @@ def _dir_size(path: str) -> int:
 
 class BagRecorder:
     def __init__(self, bag_root: str, repo_root: Optional[str] = None, run: Optional[Callable] = None,
-                 has_tmux: Optional[Callable[[], bool]] = None, domain: Optional[str] = None):
+                 has_tmux: Optional[Callable[[], bool]] = None, domain: Optional[str] = None,
+                 runtime: Optional[RobotRuntime] = None):
         self.bag_root = bag_root
-        self.domain = str(domain or os.environ.get("ROS_DOMAIN_ID", "98"))
         self.repo_root = repo_root or os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        self.runtime = runtime or RobotRuntime.resolve(self.repo_root)
+        self.domain = str(domain if domain is not None else self.runtime.domain)
+        self.session = self.runtime.bag_session
+        self.presets = robot_presets(self.runtime)
         self._run = run or _default_run
         self._has_tmux = has_tmux or (lambda: shutil.which("tmux") is not None)
         self._lock = threading.Lock()
@@ -121,12 +147,12 @@ class BagRecorder:
 
     def _active(self) -> bool:
         try:
-            return self._tmux("has-session", "-t", SESSION).returncode == 0
+            return self._tmux("has-session", "-t", self.session).returncode == 0
         except (OSError, subprocess.SubprocessError):
             return False
 
     def _env(self, key: str) -> Optional[str]:
-        res = self._tmux("show-environment", "-t", SESSION, key)
+        res = self._tmux("show-environment", "-t", self.session, key)
         if res.returncode != 0 or "=" not in res.stdout:
             return None
         return res.stdout.strip().split("=", 1)[1]
@@ -144,12 +170,12 @@ class BagRecorder:
             with open(meta_path, "w", encoding="utf-8") as f:
                 json.dump({"name": name, "topics": names, "dir": out_dir, "started_at": started}, f,
                           ensure_ascii=False, indent=2)
-            self._tmux("new-session", "-d", "-s", SESSION, "bash --norc")
-            self._tmux("set-environment", "-t", SESSION, ENV_DIR, out_dir)
-            self._tmux("set-environment", "-t", SESSION, ENV_TOPICS, " ".join(names))
-            self._tmux("set-environment", "-t", SESSION, ENV_STARTED, str(started))
-            self._tmux("send-keys", "-t", SESSION, "-l", build_record_cmd(self.repo_root, out_dir, names, self.domain))
-            self._tmux("send-keys", "-t", SESSION, "Enter")
+            self._tmux("new-session", "-d", "-s", self.session, "bash --norc")
+            self._tmux("set-environment", "-t", self.session, ENV_DIR, out_dir)
+            self._tmux("set-environment", "-t", self.session, ENV_TOPICS, " ".join(names))
+            self._tmux("set-environment", "-t", self.session, ENV_STARTED, str(started))
+            self._tmux("send-keys", "-t", self.session, "-l", build_record_cmd(self.repo_root, out_dir, names, self.domain, self.runtime))
+            self._tmux("send-keys", "-t", self.session, "Enter")
         warnings = heavy_topics(topic_types or {}, names)
         return {"ok": True, "message": "开始录包：{} 个话题".format(len(names)), "dir": out_dir,
                 "topics": names, "warnings": warnings}
@@ -160,9 +186,9 @@ class BagRecorder:
             if not self._active():
                 raise ValueError("当前没有录包")
             out_dir = self._env(ENV_DIR)
-            self._tmux("send-keys", "-t", SESSION, "C-c")
+            self._tmux("send-keys", "-t", self.session, "C-c")
             self._wait_bag_exit(out_dir)
-            self._tmux("kill-session", "-t", SESSION)
+            self._tmux("kill-session", "-t", self.session)
         size = _dir_size(out_dir) if out_dir and os.path.isdir(out_dir) else 0
         return {"ok": True, "message": "录包已结束", "dir": out_dir, "size_bytes": size}
 
@@ -172,7 +198,7 @@ class BagRecorder:
         end = time.time() + timeout
         while time.time() < end:
             try:
-                alive = self._run(["pgrep", "-f", "ros2 bag record -o {}".format(out_dir)]).returncode == 0
+                alive = self._run(["pgrep", "-f", "ros2 bag record .*{}".format(re.escape(out_dir))]).returncode == 0
             except (OSError, subprocess.SubprocessError):
                 alive = False
             if not alive:
@@ -187,6 +213,7 @@ class BagRecorder:
         return {"active": active, "tmux": self._has_tmux(), "dir": out_dir, "topics": topics,
                 "started_at": started or None,
                 "elapsed_sec": round(time.time() - started, 1) if active and started else 0.0,
+                "bag_root": self.bag_root, "session": self.session,
                 "size_bytes": _dir_size(out_dir) if out_dir and os.path.isdir(out_dir) else 0,
                 "free_bytes": self._free_bytes()}
 

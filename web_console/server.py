@@ -11,6 +11,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
+from web_console.map_catalog import inspect_catalog
+
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 MAX_BODY_BYTES = 15 * 1024 * 1024
 
@@ -83,6 +85,11 @@ def _post_routes(hub):
         hub.stall.acknowledge_alarm(mute_sec=float(req.get("mute_sec", 60.0)))
         return {"ok": True, "safety": hub.stall.evaluate()}
 
+    def odin_start(req):
+        if req != {}:
+            raise ValueError('此接口只启动 Odin1，不接受驱动配置参数')
+        return hub.start_odin()
+
     return {
         "/api/camera/control": lambda req: {
             "ok": True, "camera": hub.camera.set_enabled(bool(req.get("enabled", False)), fps=req.get("fps"))},
@@ -98,12 +105,24 @@ def _post_routes(hub):
         "/api/mission/start": lambda req: hub.mission.start(
             req.get("waypoints"), loop=req.get("loop", False), temporary=req.get("temporary", False)),
         "/api/mission/command": lambda req: hub.mission.command(req.get("action", "")),
-        "/api/stack/start": lambda req: hub.stack.start(
+        "/api/map/mapping": lambda req: hub.set_live_mapping(
+            req.get("enabled", False), clear=req.get("clear", False)),
+        "/api/odin/start": odin_start,
+        "/api/odin/stop": lambda req: hub.stop_odin(),
+        "/api/map/pcd/command": lambda req: hub.pcd_command(req),
+        "/api/map/pair/start": lambda req: hub.start_pair_capture(req.get("name")),
+        "/api/map/pair/save": lambda req: hub.pair_capture.command("save", req.get("session"), req.get("name")),
+        "/api/map/pair/cancel": lambda req: hub.pair_capture.command("cancel", req.get("session")),
+        "/api/map/clear": lambda req: hub.clear_live_map(),
+        "/api/map/editor/load": lambda req: hub.edit_saved_grid(req),
+        "/api/map/editor/save": lambda req: hub.edit_saved_grid(req, save=True),
+        "/api/map/save": lambda req: hub.save_live_map(req.get("name", "")),
+        "/api/map/select": lambda req: hub.select_map_source(req.get("source", "")),
+        "/api/stack/start": lambda req: hub.start_navigation(
             req.get("map", ""), req.get("navigation_mode", "replan_periodic"),
             planner=req.get("planner", "neupan"), sru_policy=req.get("sru_policy", "main")),
         "/api/stack/stop": lambda req: hub.stack.stop(),
-        "/api/record/start": lambda req: hub.recorder.start(
-            req.get("topics"), name=req.get("name", ""), topic_types=hub.topic_types()),
+        "/api/record/start": lambda req: hub.start_recording(req),
         "/api/record/stop": lambda req: hub.recorder.stop(),
     }
 
@@ -143,29 +162,54 @@ def make_handler(hub):
             return self.rfile.read(min(length, MAX_BODY_BYTES)) if length > 0 else b""
 
         def do_GET(self):
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
             if path in ("/", "/index.html"):
                 with open(os.path.join(STATIC_DIR, "index.html"), "rb") as f:
                     return self._send(200, f.read(), "text/html; charset=utf-8")
+            if path == "/map-editor.js":
+                with open(os.path.join(STATIC_DIR, "map-editor.js"), "rb") as f:
+                    return self._send(200, f.read(), "application/javascript; charset=utf-8")
+            if path == "/api/odin/state":
+                return self._send_json(hub.odin.status())
             if path == "/api/state":
                 return self._send_json(hub.get_snapshot())
+            if path == "/api/map/catalog":
+                return self._send_json({"ok": True, **inspect_catalog(hub.stack.maps_dir, hub.stack.reloc_dir)})
+            if path == "/api/map/pair/frame":
+                params = parse_qs(parsed.query)
+                frame = hub.pair_capture.frame(params.get('session', [''])[0], params.get('version', [''])[0])
+                return self._send_json({'frame': frame})
+            if path == "/api/map/state":
+                return self._send_json({
+                    "ok": True,
+                    "mapping": hub.live_grid.status(),
+                    "maps": hub.console.map_sources(),
+                    "websocket": hub.websocket_info(),
+                })
             if path == "/api/map.png":
-                version, png = hub.console.map_png()
+                query = parse_qs(parsed.query)
+                source = (query.get("source") or [None])[0]
+                map_source = source or hub.console.selected_map_source()
+                version, png = hub.console.map_png(map_source)
                 if png is None:
                     return self._send_json({"ok": False, "error": "map not received"}, status=404)
-                etag = '"{}"'.format(version)
+                etag = '"{}-{}"'.format(map_source, version)
                 if self.headers.get("If-None-Match") == etag:
                     return self._send(304, b"", "image/png", [("ETag", etag)])
                 return self._send(200, png, "image/png", [("ETag", etag)])
+            if path == "/api/map/pcd/files":
+                return self._send_json({"files": hub.pcd.files() if hub.runtime.robot == "d1" else []})
             if path == "/api/stack/state":
-                from web_console.stack import MODES, PLANNERS
+                from web_console.stack import MODES
                 payload = hub.stack.status()
+                payload["pcd"] = hub.pcd.status()
+                payload["pair_capture"] = hub.pair_capture.status()
                 payload.update({"maps": hub.stack.list_maps(), "modes": list(MODES),
-                                "planners": list(PLANNERS), "sru_policies": hub.stack.list_sru_policies()})
+                                "planners": list(hub.stack.planners), "sru_policies": hub.stack.list_sru_policies()})
                 return self._send_json(payload)
             if path == "/api/record/state":
-                from web_console.recorder import PRESETS
-                return self._send_json(dict(hub.recorder.status(), presets=PRESETS))
+                return self._send_json(dict(hub.recorder.status(), presets=hub.recorder.presets))
             if path == "/api/record/topics":
                 return self._send_json({"topics": hub.topics()})
             if path == "/api/camera/frame.jpg":
@@ -213,6 +257,8 @@ def make_handler(hub):
                     volume = int((qs.get("volume") or ["100"])[0])
                     mime = (qs.get("mime") or [self.headers.get("Content-Type", "webm")])[0]
                     return self._send_json(hub.intercom.speak_raw_async(body, mime_or_ext=mime, volume=volume))
+                if parsed.path.startswith(("/api/map/pcd/", "/api/map/pair/", "/api/map/editor/", "/api/odin/")) and self.headers.get_content_type() != "application/json":
+                    return self._send_json({"ok": False, "error": "需要 application/json"}, status=415)
                 handler = routes.get(parsed.path)
                 if handler is None:
                     return self._send_json({"ok": False, "error": "Not Found"}, status=404)

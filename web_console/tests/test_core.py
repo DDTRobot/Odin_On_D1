@@ -74,6 +74,37 @@ def test_state_snapshot_pose():
     assert state.snapshot()["pose"] is None
 
 
+def test_path_layers_expire_and_hide_with_mission(monkeypatch):
+    now = [10.0]
+    monkeypatch.setattr(core.time, "monotonic", lambda: now[0])
+    state = core.ConsoleState()
+    empty = dict.fromkeys(core.PATH_LAYERS)
+    assert state.snapshot()["paths"] == empty
+    state.note_path_mission_state("NAVIGATING")
+    for layer in core.PATH_LAYERS:
+        state.set_path(layer, [(0, 1), (1, 2)])
+    assert all(p["points"] == ((0.0, 1.0), (1.0, 2.0)) for p in state.snapshot()["paths"].values())
+    now[0] += core.LIVE_PATH_MAX_AGE_SEC + 0.1
+    paths = state.snapshot()["paths"]
+    assert paths["tracking"] is paths["local"] is None
+    assert paths["global"] is not None
+    now[0] = 10.0 + core.PATH_MISSION_MAX_AGE_SEC + 0.1
+    assert state.snapshot()["paths"] == empty
+    state.note_path_mission_state("COMPLETED")
+    state.note_path_mission_state("NAVIGATING")
+    assert state.snapshot()["paths"] == empty
+
+
+def test_long_paths_keep_endpoints_and_invalid_paths_clear():
+    state = core.ConsoleState()
+    state.set_path("global", [(x, 0) for x in range(5000)])
+    points = state.snapshot()["paths"]["global"]["points"]
+    assert len(points) == core.PATH_MAX_POINTS
+    assert (points[0], points[-1]) == ((0.0, 0.0), (4999.0, 0.0))
+    state.set_path("global", [(1, 2), (math.nan, 3)])
+    assert state.snapshot()["paths"]["global"] is None
+
+
 def test_state_map_version_and_png():
     state = core.ConsoleState()
     assert state.map_png() == (0, None)
@@ -83,7 +114,7 @@ def test_state_map_version_and_png():
     assert version == 1
     assert decode_png_gray(png)[:2] == (2, 2)
     meta = state.snapshot()["map"]
-    assert meta == {"version": 1, "width": 2, "height": 2, "resolution": 0.05,
+    assert meta == {"version": 1, "source": "static", "width": 2, "height": 2, "resolution": 0.05,
                     "origin": {"x": -1.0, "y": -3.0}}
     state.set_map(2, 2, 0.05, -1.0, -3.0, cells)
     assert state.map_png()[0] == 1
@@ -111,4 +142,27 @@ def test_load_pgm_yaml_matches_map_server_orientation_and_thresholds(tmp_path):
     assert (pw, ph) == (2, 2)
     assert rows[0] == [255, core.UNKNOWN_GRAY]
     assert rows[1] == [0, 255]
+
+
+def test_static_and_live_map_sources_are_isolated_and_selectable():
+    state = core.ConsoleState()
+    cells = array.array("b", [0, 100, -1, 0])
+    state.set_map(2, 2, 0.1, -1.0, -2.0, cells, source="static")
+    state.set_map(3, 1, 0.2, 4.0, 5.0, array.array("b", [100, 0, -1]), source="live")
+
+    assert state.selected_map_source() == "static"
+    assert state.snapshot()["map"]["source"] == "static"
+    sources = state.map_sources()
+    assert sources["static"]["source"] == "static"
+    assert sources["live"]["source"] == "live"
+    assert state.select_map_source("live") is True
+    assert state.snapshot()["map"]["source"] == "live"
+    assert state.map_packet("live")["map"]["width"] == 3
+    assert state.map_packet("static")["map"]["width"] == 2
+
+    assert state.clear_map("live") is True
+    assert state.selected_map_source() == "static"
+    assert state.snapshot()["map"]["source"] == "static"
+    assert state.map_png("live") == (0, None)
+    assert state.select_map_source("live") is False
 
