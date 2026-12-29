@@ -1,6 +1,6 @@
 # 留形科技 odin1 空间记忆模组在 D1 上的控制指南
 
-本项目基于留形科技开源项目[Odin-Nav-Stack](https://github.com/ManifoldTechLtd/Odin-Nav-Stack2.git)开发，主要面向本末科技 D1 机器人自主导航，集成 Odin 建图定位、全局路径规划、NeuPAN 局部避障、底盘控制及 Web 可视化控制台，整体系统架构图如下：
+本项目基于留形科技开源项目[Odin-Nav-Stack](https://github.com/ManifoldTechLtd/Odin-Nav-Stack2.git)开发，主要面向本末科技 D1 机器人自主导航，集成 留形科技Odin1 建图定位、全局路径规划、NeuPAN 局部避障、底盘控制及 Web 可视化控制台，整体系统架构图如下：
 
 ![odin1_on_d1](./figures/odin1_on_D1.jpg)
 ![odin1_on_d1](./figures/web.gif)
